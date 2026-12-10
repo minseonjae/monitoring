@@ -1,0 +1,2054 @@
+'use strict';
+// Monitoring dashboard. No framework, no build step. All DOM is created with
+// h() and textContent, never innerHTML, so data cannot inject markup.
+
+const $app = document.getElementById('app');
+const $topbar = document.getElementById('topbar');
+const $live = document.getElementById('live');
+const $liveText = document.getElementById('live-text');
+function setLive(on) {
+  $live.classList.toggle('on', on);
+  $liveText.textContent = on ? t('실시간') : t('연결 끊김');
+}
+
+// ---------------------------------------------------------------- helpers --
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+const setText = (el, t) => { if (el.textContent !== t) el.textContent = t; };
+// showEl touches the hidden attribute only when it changes (no per-second DOM writes).
+const showEl = (el, on) => { if (el.hidden === !!on) el.hidden = !on; };
+// press marks a toggle button as the chosen one, for eyes and screen readers.
+const press = (b, on) => { b.classList.toggle('active', on); b.setAttribute('aria-pressed', String(on)); };
+
+// syncRows updates a tbody in place. Each row is [key, ...cells], a cell is
+// a string or [text, class, title]. Rows are kept by key and only changed
+// text is rewritten, so the 1 s updates neither rebuild the table nor clear
+// a text selection (an IP or mount being copied).
+const tableRows = new WeakMap();
+function syncRows(tbody, rows) {
+  const old = tableRows.get(tbody) || new Map();
+  const next = new Map();
+  rows.forEach(([key, ...cells], i) => {
+    if (next.has(key)) key = `${key}\u0000${i}`; // same label twice (two identical GPUs)
+    let tr = old.get(key);
+    if (!tr || tr.cells.length !== cells.length) tr = h('tr', {}, cells.map(() => h('td')));
+    cells.forEach((c, j) => {
+      const [text, cls = '', title] = Array.isArray(c) ? c : [c];
+      const td = tr.cells[j];
+      setText(td, text ?? '');
+      if (td.className !== cls) td.className = cls;
+      if (title != null && td.title !== title) td.title = title;
+    });
+    next.set(key, tr);
+    if (tbody.children[i] !== tr) tbody.insertBefore(tr, tbody.children[i] || null);
+  });
+  for (const [k, tr] of old) if (next.get(k) !== tr) tr.remove();
+  tableRows.set(tbody, next);
+}
+
+async function api(method, path, body) {
+  const opt = { method, headers: {} };
+  if (body !== undefined) {
+    opt.headers['Content-Type'] = 'application/json';
+    opt.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opt);
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* empty body */ }
+  if (res.status === 401 && !path.startsWith('/api/auth/')) {
+    go('/login');
+    throw new Error(t('로그인이 필요합니다'));
+  }
+  if (!res.ok) throw new Error(tServer(data && data.error) || t('요청 실패 ({n})', { n: res.status }));
+  return data;
+}
+
+const fmt = {
+  pct: v => v == null ? '–' : `${v.toFixed(v < 10 ? 1 : 0)}%`,
+  bytes(b) {
+    if (b == null) return '–';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    let i = 0;
+    while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+    return `${b.toFixed(b < 10 && i > 0 ? 1 : 0)} ${u[i]}`;
+  },
+  rate: b => b == null ? '–' : `${fmt.bytes(b)}/s`,
+  temp: c => c == null ? '–' : `${c.toFixed(0)}°C`,
+  watts: w => w == null ? '–' : `${w.toFixed(1)} W`,
+  dur(s) {
+    if (s == null || s < 0) return '–';
+    if (s < 60) return t('{n}초', { n: Math.floor(s) });
+    const d = Math.floor(s / 86400), hh = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+    if (d) return t('{d}일 {h}시간', { d, h: hh });
+    if (hh) return t('{h}시간 {m}분', { h: hh, m });
+    return t('{m}분', { m });
+  },
+  ago: ts => ts ? t('{d} 전', { d: fmt.dur(Date.now() / 1000 - ts) }) : t('수신 기록 없음'),
+  osLabel: os => ({ linux: 'Linux', darwin: 'macOS', windows: 'Windows', synology: 'Synology' }[os] || os || ''),
+};
+
+// Container CPU arrives like `docker stats` (one core = 100 %); it is shown as
+// a share of the whole host (all cores = 100 %).
+const cpuShare = (v, threads) => v == null ? null : threads ? v / threads : v;
+const tbl = (...kids) => h('div', { class: 'table-wrap' }, h('table', {}, ...kids));
+const pctAxis = v => v == null ? '–' : `${v.toFixed(0)}%`;
+const memPct = (used, total) => total ? used / total * 100 : null;
+const level = p => p == null ? '' : p >= 90 ? 'crit' : p >= 75 ? 'warn' : '';
+
+function meter(label) {
+  const fill = h('i');
+  const bar = h('div', { class: 'bar' }, fill);
+  const val = h('span', { class: 'val num' });
+  const el = h('div', { class: 'meter' }, h('span', { class: 'lbl', text: label }), bar, val);
+  let lastW = '';
+  return {
+    el,
+    set(p, text) {
+      // Compared with the last value written: style.width reads back normalised.
+      const w = `${Math.max(0, Math.min(100, p || 0))}%`, cls = `bar ${level(p)}`;
+      if (w !== lastW) { fill.style.width = w; lastW = w; }
+      if (bar.className !== cls) bar.className = cls;
+      setText(val, text ?? fmt.pct(p));
+    },
+  };
+}
+
+// ------------------------------------------------------ language & theme --
+
+const SVGNS = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  light: ['M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4', 'circle:12,12,4'],
+  dark: ['M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5Z'],
+  auto: ['fill:M12 4a8 8 0 0 1 0 16Z', 'circle:12,12,8'],
+};
+function icon(name) {
+  const svg = document.createElementNS(SVGNS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'icon');
+  for (const d of ICONS[name]) {
+    let el;
+    if (d.startsWith('circle:')) {
+      const [cx, cy, r] = d.slice(7).split(',');
+      el = document.createElementNS(SVGNS, 'circle');
+      el.setAttribute('cx', cx); el.setAttribute('cy', cy); el.setAttribute('r', r);
+    } else {
+      el = document.createElementNS(SVGNS, 'path');
+      el.setAttribute('d', d.replace(/^fill:/, ''));
+      if (d.startsWith('fill:')) el.setAttribute('class', 'fill');
+    }
+    svg.append(el);
+  }
+  return svg;
+}
+const THEME_LABEL = { auto: t('자동'), light: t('라이트'), dark: t('다크') };
+
+function langSelect() {
+  const sel = h('select', { class: 'lang-select', 'aria-label': t('언어'), onchange: () => setLang(sel.value) },
+    LANGS.map(([k, label]) => h('option', { value: k, text: label, selected: k === LANG })));
+  return sel;
+}
+
+// themeButton cycles auto → light → dark; the icon shows the current choice.
+function themeButton() {
+  const btn = h('button', { class: 'icon-btn', type: 'button' });
+  const draw = () => {
+    btn.replaceChildren(icon(themePref));
+    btn.title = t('테마: {t}', { t: themePref === 'auto' ? t('자동 (시스템 설정을 따름)') : THEME_LABEL[themePref] });
+    btn.setAttribute('aria-label', btn.title);
+  };
+  btn.addEventListener('click', () => { setTheme(THEMES[(THEMES.indexOf(themePref) + 1) % THEMES.length]); syncPrefs(); });
+  prefWidgets.push(draw);
+  draw();
+  return btn;
+}
+
+// segmented is a row of toggle buttons (the settings page's choices).
+function segmented(items, current, onPick) {
+  const btns = items.map(([k, label]) => h('button', { type: 'button', text: label, onclick: () => onPick(k) }));
+  const draw = () => btns.forEach((b, i) => press(b, items[i][0] === current()));
+  prefWidgets.push(draw);
+  draw();
+  return h('div', { class: 'ranges' }, btns);
+}
+
+// Every widget showing a preference redraws when one of them changes it.
+let prefWidgets = [];
+function syncPrefs() { prefWidgets.forEach(fn => fn()); }
+
+const prefsCompact = () => h('div', { class: 'prefs' }, langSelect(), themeButton());
+
+// Charts take their colours when they are built: rebuild pages that have them.
+themeListeners.push(() => {
+  colorCache.clear(); // sparklines pick up the new palette on their next draw
+  syncPrefs();
+  if (me && location.pathname.startsWith('/hosts/')) render();
+});
+
+for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
+for (const el of document.querySelectorAll('[data-i18n-title]')) el.title = t(el.dataset.i18nTitle);
+document.getElementById('prefs').replaceWith(prefsCompact());
+const TOPBAR_WIDGETS = prefWidgets.length;
+
+// ----------------------------------------------------------------- router --
+
+let teardown = null;
+// renderGen changes on every navigation. A page that awaits checks it
+// afterwards: if the user has moved on, it must not draw or open a stream.
+let renderGen = 0;
+const stale = gen => gen !== renderGen;
+let me = null;
+let lastPage = ''; // path + query of the last render
+
+function go(path, replace) {
+  if (location.pathname + location.search !== path) history[replace ? 'replaceState' : 'pushState'](null, '', path);
+  render();
+}
+
+window.addEventListener('popstate', render);
+document.addEventListener('click', e => {
+  const a = e.target.closest('a[data-link]');
+  if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+  e.preventDefault();
+  go(a.getAttribute('href'));
+});
+
+async function render() {
+  const gen = ++renderGen;
+  if (teardown) { teardown(); teardown = null; }
+  $live.hidden = true; // shown again by openStream
+  closeModal();
+  $app.replaceChildren();
+  prefWidgets.length = TOPBAR_WIDGETS;
+  const path = location.pathname;
+
+  let st;
+  try { st = await api('GET', '/api/auth/state'); }
+  catch (e) { if (!stale(gen)) $app.append(h('div', { class: 'empty', text: t('서버에 연결할 수 없습니다: {e}', { e: e.message }) })); return; }
+  if (stale(gen)) return;
+  me = st.username || null;
+
+  if (st.setup_required && path !== '/setup') return go('/setup', true);
+  if (!st.setup_required && !me && path !== '/login') return go('/login', true);
+  if (me && (path === '/login' || path === '/setup')) return go('/', true);
+
+  $topbar.hidden = !me;
+  const ctrPath = path.match(/^\/hosts\/([0-9a-f-]{36})\/containers\/([^/]+)$/);
+  const cur = path + location.search;
+  const inHosts = path === '/' || path.startsWith('/hosts/') || path.startsWith('/docker');
+  for (const a of $topbar.querySelectorAll('nav a')) {
+    const href = a.getAttribute('href');
+    let on;
+    if (a.classList.contains('nav-top')) on = inHosts;
+    else if (a.closest('.menu')) on = href === '/docker' ? path.startsWith('/docker') || !!ctrPath : href === cur;
+    else on = path.startsWith(href);
+    a.classList.toggle('active', on);
+  }
+  document.activeElement?.blur?.(); // close the dropdown after a click
+
+  const moved = lastPage !== '' && cur !== lastPage;
+  lastPage = cur;
+  await routePage(path, ctrPath);
+  // After navigating, keyboard and screen-reader users start on the new
+  // page's heading instead of <body> (pages that focus an input keep that;
+  // a re-render of the same page, such as a theme change, moves nothing).
+  if (!moved || stale(gen) || (document.activeElement && document.activeElement !== document.body)) return;
+  const h1 = $app.querySelector('h1');
+  if (h1) { h1.tabIndex = -1; h1.focus({ preventScroll: true }); }
+}
+
+function routePage(path, ctrPath) {
+  if (path === '/setup') return pageAuth(true);
+  if (path === '/login') return pageAuth(false);
+  if (path === '/settings') return pageSettings();
+  if (path === '/alerts') return pageAlerts();
+  if (path === '/docker') return pageDocker(new URLSearchParams(location.search).get('host'));
+  if (ctrPath) {
+    let name;
+    try { name = decodeURIComponent(ctrPath[2]); } catch (_) { name = ctrPath[2]; }
+    return pageContainer(ctrPath[1], name);
+  }
+  const m = path.match(/^\/hosts\/([0-9a-f-]{36})$/);
+  if (m) return pageHost(m[1]);
+  return pageOverview(new URLSearchParams(location.search).get('type'));
+}
+
+// ------------------------------------------------------------ live stream --
+
+const HIDDEN_GRACE = 30000; // ms a tab may stay hidden before its stream is closed
+const RETRY_MIN = 2000, RETRY_MAX = 30000;
+
+// openStream keeps the page's live stream and returns a function that closes
+// it for good. While any stream is open every agent and NAS samples at 1 s,
+// so a tab hidden for HIDDEN_GRACE closes its stream; when the tab is shown
+// again, reseed() refills the page from /recent before the stream reopens.
+// The browser retries a dropped connection by itself, but gives up on a
+// non-200 answer (a proxy's 502/503 while the server restarts, a 404 for a
+// deleted host); such a stream is reopened here with backoff.
+function openStream(hostId, handlers, reseed) {
+  const q = new URLSearchParams();
+  if (hostId) q.set('host', hostId);
+  if (handlers.docker) q.set('docker', '1');
+  // Pages that only show the alert badge ask for a small "badge" event
+  // instead of the whole overview (an older server ignores ov=0).
+  if (!handlers.overview) q.set('ov', '0');
+  const url = '/api/events' + (q.size ? `?${q}` : '');
+  const onOverview = handlers.overview;
+  handlers = {
+    ...handlers,
+    overview: hosts => { updateAlertBadge(hosts); onOverview?.(hosts); },
+    badge: x => setAlertBadge(x.alerts),
+  };
+  let es = null, closed = false, paused = false, retry = null, hideTimer = null, delay = RETRY_MIN;
+
+  function connect() {
+    if (closed || paused || es) return;
+    const src = es = new EventSource(url);
+    $live.hidden = false;
+    setLive(false);
+    $liveText.textContent = t('연결 중');
+    for (const [ev, fn] of Object.entries(handlers)) {
+      src.addEventListener(ev, e => fn(JSON.parse(e.data)));
+    }
+    src.addEventListener('logout', () => { stop(); go('/login'); });
+    // After the browser reconnected by itself (e.g. a server restart), refill
+    // what was missed, as resume() does before a reopened stream.
+    let dropped = false;
+    src.onopen = () => {
+      delay = RETRY_MIN; setLive(true);
+      if (dropped) { dropped = false; Promise.resolve(reseed?.()).catch(() => {}); }
+    };
+    src.onerror = async () => {
+      if (es !== src) return;
+      dropped = true;
+      setLive(false);
+      if (src.readyState === EventSource.CLOSED) { es = null; schedule(); return; }
+      // The browser is retrying; stop if the session is gone.
+      try {
+        const st = await api('GET', '/api/auth/state');
+        if (!st.username && !closed) { stop(); go('/login'); }
+      } catch (_) { /* server down: the browser keeps retrying */ }
+    };
+  }
+
+  // schedule tries again after delay, doubling it up to RETRY_MAX.
+  function schedule() {
+    clearTimeout(retry);
+    retry = setTimeout(attempt, delay);
+    delay = Math.min(delay * 2, RETRY_MAX);
+  }
+  async function attempt() {
+    retry = null;
+    if (closed || paused) return;
+    let ok;
+    try { ok = await probe(); } catch (_) { ok = null; }
+    if (closed || paused || ok === false) return;
+    if (ok === null) { schedule(); return; } // still unreachable
+    resume();
+  }
+  // probe: false = navigated away (signed out, host deleted), true = go on.
+  async function probe() {
+    const st = await api('GET', '/api/auth/state'); // throws while unreachable
+    if (closed) return false;
+    if (!st.username) { stop(); go('/login'); return false; }
+    if (hostId) {
+      const res = await fetch(`/api/hosts/${hostId}`);
+      if (closed) return false;
+      if (res.status === 404) { handlers.gone?.({ id: hostId }); return false; }
+      if (!res.ok) throw new Error(String(res.status));
+    }
+    return true;
+  }
+  async function resume() {
+    if (closed || paused || es) return;
+    $live.hidden = false;
+    $liveText.textContent = t('연결 중');
+    try { await reseed?.(); } catch (_) { /* live data fills in anyway */ }
+    connect();
+  }
+
+  function pause() {
+    hideTimer = null;
+    paused = true;
+    clearTimeout(retry); retry = null;
+    if (es) { es.close(); es = null; }
+    setLive(false);
+  }
+  function onVisibility() {
+    if (document.hidden) {
+      if (!paused && !hideTimer) hideTimer = setTimeout(pause, HIDDEN_GRACE);
+      return;
+    }
+    clearTimeout(hideTimer); hideTimer = null;
+    if (paused) { paused = false; delay = RETRY_MIN; resume(); }
+  }
+  function stop() {
+    closed = true;
+    clearTimeout(retry); clearTimeout(hideTimer);
+    document.removeEventListener('visibilitychange', onVisibility);
+    if (es) { es.close(); es = null; }
+  }
+
+  document.addEventListener('visibilitychange', onVisibility);
+  connect();
+  onVisibility(); // a page opened in a background tab starts its grace period now
+  return stop;
+}
+
+const $navAlerts = document.getElementById('nav-alerts');
+function setAlertBadge(n) {
+  n = n || 0;
+  showEl($navAlerts, n > 0);
+  setText($navAlerts, String(n));
+}
+function updateAlertBadge(hosts) {
+  setAlertBadge(hosts.reduce((sum, x) => sum + (x.alerts?.length || 0), 0));
+}
+
+// ------------------------------------------------------------------- auth --
+
+function pageAuth(setup) {
+  const user = h('input', { type: 'text', autocomplete: 'username', required: true, maxlength: 64 });
+  const pass = h('input', { type: 'password', autocomplete: setup ? 'new-password' : 'current-password', required: true });
+  const pass2 = setup ? h('input', { type: 'password', autocomplete: 'new-password', required: true }) : null;
+  const err = h('div', { class: 'error' });
+  const btn = h('button', { class: 'btn primary', type: 'submit', text: setup ? t('계정 만들기') : t('로그인') });
+
+  const form = h('form', {
+    class: 'auth-box',
+    async onsubmit(e) {
+      e.preventDefault();
+      err.textContent = '';
+      if (setup && pass.value !== pass2.value) { err.textContent = t('비밀번호가 서로 다릅니다'); return; }
+      btn.disabled = true;
+      try {
+        await api('POST', setup ? '/api/auth/setup' : '/api/auth/login', { username: user.value.trim(), password: pass.value });
+        go('/');
+      } catch (ex) { err.textContent = ex.message; }
+      finally { btn.disabled = false; }
+    },
+  },
+    h('h1', { text: setup ? t('관리자 계정 만들기') : t('로그인') }),
+    setup ? h('p', { class: 'muted', text: t('처음 실행했습니다. 대시보드에 로그인할 계정을 만드세요.') }) : null,
+    h('label', { text: t('아이디') }), user,
+    h('label', { text: setup ? t('비밀번호 (10자 이상)') : t('비밀번호') }), pass,
+    setup ? [h('label', { text: t('비밀번호 확인') }), pass2] : null,
+    btn, err,
+  );
+  $app.append(form, h('div', { class: 'auth-prefs' }, prefsCompact()));
+  user.focus();
+}
+
+// --------------------------------------------------------------- overview --
+
+const HOST_TYPES = {
+  physical: { title: 'Physical', match: x => x.source !== 'synology', empty: t('에이전트를 설치한 서버가 없습니다. "호스트 추가"로 연결하세요.') },
+  synology: { title: 'Synology', match: x => x.source === 'synology', empty: t('등록된 Synology NAS가 없습니다. "Synology NAS 추가"로 연결하세요.') },
+};
+
+function pageOverview(type) {
+  const kind = HOST_TYPES[type] || null;
+  const grid = h('div', { class: 'grid' });
+  const empty = h('div', { class: 'empty', hidden: true },
+    h('b', { text: t('표시할 호스트가 없습니다') }), kind ? kind.empty : t('오른쪽 위 "호스트 추가"로 에이전트를 연결하거나 Synology NAS를 추가하세요.'));
+  const tiles = {};
+  const tile = (k, label) => {
+    const main = document.createTextNode(''), small = h('small', { hidden: true });
+    tiles[k] = { main, small, el: h('div', { class: 'tile' }, h('div', { class: 'k', text: label }), h('div', { class: 'v' }, main, small)) };
+    return tiles[k].el;
+  };
+  const summary = h('div', { class: 'summary' },
+    tile('hosts', t('온라인 호스트')), tile('alerts', t('발생 중인 알림')), tile('ctr', t('실행 중인 컨테이너')));
+  $app.append(
+    h('div', { class: 'page-head' },
+      h('h1', { text: kind ? kind.title : t('전체 호스트') }), h('span', { class: 'spacer' }),
+      type !== 'physical' ? h('button', { class: type === 'synology' ? 'btn primary' : 'btn', text: t('Synology NAS 추가'), onclick: () => openNASModal() }) : null,
+      type !== 'synology' ? h('button', { class: 'btn primary', text: t('호스트 추가'), onclick: openEnrollModal }) : null),
+    summary, empty, grid,
+  );
+
+  const setTile = (k, main, small, bad) => {
+    const x = tiles[k];
+    if (x.main.nodeValue !== main) x.main.nodeValue = main;
+    showEl(x.small, !!small);
+    if (small) setText(x.small, small);
+    x.el.classList.toggle('crit', !!bad);
+  };
+  const cards = new Map();
+  const update = all => {
+    const hosts = kind ? all.filter(kind.match) : all;
+    showEl(empty, hosts.length === 0);
+    showEl(summary, hosts.length > 0);
+    const seen = new Set();
+    hosts.forEach((host, i) => {
+      seen.add(host.id);
+      let c = cards.get(host.id);
+      if (!c) { c = hostCard(host.id); cards.set(host.id, c); }
+      if (grid.children[i] !== c.el) grid.insertBefore(c.el, grid.children[i] || null);
+      c.update(host);
+    });
+    for (const [id, c] of cards) if (!seen.has(id)) { c.el.remove(); cards.delete(id); }
+
+    const online = hosts.filter(x => x.online);
+    const nAlerts = hosts.reduce((a, x) => a + (x.alerts?.length || 0), 0);
+    const docker = hosts.filter(x => x.docker_on && x.online);
+    setTile('hosts', String(online.length), `/ ${hosts.length}`, online.length < hosts.length);
+    setTile('alerts', String(nAlerts), '', nAlerts > 0);
+    setTile('ctr', String(docker.reduce((a, x) => a + x.ctr_running, 0)), `/ ${docker.reduce((a, x) => a + x.ctr_total, 0)}`);
+    onOverviewUpdate(all);
+  };
+  api('GET', '/api/hosts').then(update).catch(() => {});
+  // After the stream was closed (hidden tab, lost connection) the cards
+  // refill their sparklines from the server's recent window.
+  const reseed = () => Promise.all([...cards.values()].map(c => c.seed(true)));
+  teardown = openStream(null, { overview: update }, reseed);
+}
+
+// clockSkewText explains a host clock that is off from the server's (skew_sec:
+// server time minus the agent's sample time, so positive = agent behind).
+const clockSkewText = sec => {
+  const d = fmt.dur(Math.abs(sec));
+  return sec > 0
+    ? t('이 호스트의 시계가 서버보다 {d} 늦습니다. 2분 넘게 차이 나면 전송이 거부되니 에이전트 머신의 시간 동기화(NTP)를 확인하세요.', { d })
+    : t('이 호스트의 시계가 서버보다 {d} 빠릅니다. 2분 넘게 차이 나면 전송이 거부되니 에이전트 머신의 시간 동기화(NTP)를 확인하세요.', { d });
+};
+
+function hostCard(id) {
+  const dot = h('span', { class: 'status' });
+  const name = h('span', { class: 'name' });
+  const skew = h('span', { class: 'skew-tag', hidden: true, text: t('시계 차이') });
+  const os = h('span', { class: 'os-tag' });
+  const sub = h('div', { class: 'sub' });
+  const alerts = h('div', { class: 'alerts' });
+  const spark = label => {
+    const v = h('b'), sl = sparkline('--c1', 'card');
+    return { v, sl, el: h('div', {}, h('div', { class: 'k' }, h('span', { text: label }), v), sl.el) };
+  };
+  const cpuS = spark('CPU'), memS = spark(t('메모리'));
+  const disk = meter(t('디스크'));
+  // Footer rows are built once and only their text changes each second.
+  const foot = h('dl', { class: 'card-foot' });
+  const footRow = (label, two) => {
+    const r = { dt: h('dt', { text: label }), a: h('dd', two ? {} : { class: 'span' }), b: two ? h('dd') : null };
+    foot.append(r.dt, r.a, ...(two ? [r.b] : []));
+    return r;
+  };
+  const fNet = footRow(t('네트워크'), true), fIO = footRow(t('디스크 I/O'), true);
+  const fTemp = footRow(t('온도')), fPower = footRow(t('전력')), fCtr = footRow(t('컨테이너'));
+  const fNote = h('div', { class: 'note', hidden: true });
+  foot.append(fNote);
+  const setRow = (r, on, a, b) => {
+    for (const e of [r.dt, r.a, r.b]) if (e) showEl(e, on);
+    if (!on) return;
+    setText(r.a, a);
+    if (r.b) setText(r.b, b);
+  };
+  const el = h('a', { class: 'card', href: `/hosts/${id}`, 'data-link': true },
+    h('div', { class: 'card-head' }, dot, name, skew, os), sub, alerts,
+    h('div', { class: 'card-spark' }, cpuS.el, memS.el), disk.el, foot);
+
+  let hist = { cpu: [], mem: [] };
+  let memTotal = 0;
+  const keep = a => { if (a.length > SPARK_POINTS) a.splice(0, a.length - SPARK_POINTS); };
+  // Seeded memory is in bytes; it is converted once the total is known.
+  const memToPct = () => {
+    if (!hist.memRaw || !memTotal) return;
+    hist.mem = hist.mem.map(v => v == null ? null : memPct(v, memTotal));
+    hist.memRaw = false;
+  };
+  // seed fills the sparklines from the server's recent window (lite: only
+  // ts, cpu and mem of the newest points). force replaces what the card
+  // already has, after the stream was closed for a while.
+  const seed = force => api('GET', `/api/hosts/${id}/recent?lite=1`).then(r => {
+    if (!r?.ts?.length || (!force && hist.cpu.length > 5)) return;
+    hist = { cpu: sparkSlots(r.ts, r.cpu), mem: sparkSlots(r.ts, r.mem), memRaw: true };
+    memToPct();
+  }).catch(() => {});
+  seed(false);
+
+  return {
+    el,
+    seed,
+    update(x) {
+      el.classList.toggle('offline', !x.online);
+      el.classList.toggle('alerting', !!x.alerts?.length);
+      renderAlertList(alerts, [...(x.alerts || []), ...(x.source_err ? [x.source_err] : [])]);
+      dot.classList.toggle('on', x.online);
+      setText(name, x.name);
+      setText(os, fmt.osLabel(x.os) || '?');
+      setText(sub, [x.os_version, x.cpu_model].filter(Boolean).join(' · ') || t('정보 수신 전'));
+      showEl(skew, !!x.skew_sec);
+      const skewTip = x.skew_sec ? clockSkewText(x.skew_sec) : '';
+      if (skew.title !== skewTip) skew.title = skewTip;
+
+      if (x.mem_total) memTotal = x.mem_total;
+      memToPct();
+      const mp = memPct(x.mem_used, x.mem_total);
+      if (!hist.memRaw) {
+        // Offline ticks are holes, so an outage shows as a gap and the
+        // points from before it scroll away instead of joining new ones.
+        hist.cpu.push(x.online ? x.cpu ?? null : null); hist.mem.push(x.online ? mp ?? null : null);
+        keep(hist.cpu); keep(hist.mem);
+      }
+      setText(cpuS.v, x.online ? fmt.pct(x.cpu) : '–');
+      setText(memS.v, x.online ? fmt.pct(mp) : '–');
+      cpuS.sl.draw(x.online ? hist.cpu : [], 100, level(x.cpu));
+      memS.sl.draw(x.online ? hist.mem : [], 100, level(mp), '--c2');
+      disk.set(x.disk_pct, fmt.pct(x.disk_pct));
+
+      const on = x.online;
+      setRow(fNet, on, `↓ ${fmt.rate(x.net_rx)}`, `↑ ${fmt.rate(x.net_tx)}`);
+      setRow(fIO, on, `R ${fmt.rate(x.disk_r)}`, `W ${fmt.rate(x.disk_w)}`);
+      setRow(fTemp, on && x.temp != null, fmt.temp(x.temp));
+      setRow(fPower, on && x.power != null, fmt.watts(x.power));
+      setRow(fCtr, on && !!x.docker_on, t('{a} / {b} 실행', { a: x.ctr_running, b: x.ctr_total }));
+      const note = on ? (x.uptime ? t('가동 {d}', { d: fmt.dur(x.uptime) }) : '') : t('오프라인 · {ago}', { ago: fmt.ago(x.last_seen) });
+      showEl(fNote, !!note);
+      setText(fNote, note);
+    },
+  };
+}
+
+// ------------------------------------------------------------ enroll modal --
+
+let modalEl = null;
+let modalReturn = null; // element focused before the dialog opened
+let onOverviewUpdate = () => {};
+
+function closeModal() {
+  if (modalEl) {
+    modalEl.remove(); modalEl = null;
+    document.removeEventListener('keydown', modalKeys);
+    const back = modalReturn;
+    modalReturn = null;
+    if (back?.isConnected) back.focus({ preventScroll: true });
+  }
+  onOverviewUpdate = () => {};
+}
+
+// showModal opens box as a modal dialog: Escape closes it, Tab stays inside,
+// and focus goes back where it was on close.
+function showModal(box) {
+  closeModal();
+  modalReturn = document.activeElement;
+  box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-modal', 'true');
+  const title = box.querySelector('h1');
+  if (title) { title.id = 'modal-title'; box.setAttribute('aria-labelledby', 'modal-title'); }
+  modalEl = h('div', { class: 'modal-bg', onclick: e => { if (e.target === modalEl) closeModal(); } }, box);
+  document.body.append(modalEl);
+  document.addEventListener('keydown', modalKeys);
+  modalFocusables()[0]?.focus();
+}
+
+const modalFocusables = () => modalEl ? [...modalEl.querySelectorAll(
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea, [tabindex]:not([tabindex="-1"])')]
+  .filter(el => el.offsetParent !== null) : [];
+
+function modalKeys(e) {
+  if (!modalEl) return;
+  if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); closeModal(); return; }
+  if (e.key !== 'Tab') return;
+  const f = modalFocusables();
+  if (!f.length) return;
+  const first = f[0], last = f[f.length - 1], cur = document.activeElement;
+  if (!modalEl.contains(cur) || (e.shiftKey && cur === first) || (!e.shiftKey && cur === last)) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+}
+
+async function openEnrollModal() {
+  let tok;
+  try { tok = await api('POST', '/api/enroll-tokens'); }
+  catch (e) { alert(e.message); return; }
+
+  const status = h('p', { class: 'muted', text: t('에이전트 연결을 기다리는 중…') });
+  const knownIds = new Set();
+  let first = true;
+  const watchNewHost = hosts => {
+    if (first) { hosts.forEach(x => knownIds.add(x.id)); first = false; return; }
+    const added = hosts.find(x => !knownIds.has(x.id));
+    if (added) {
+      status.className = '';
+      status.textContent = t(added.online ? '✓ "{name}" 등록됨 · 수신 중' : '✓ "{name}" 등록됨 · 이제 run을 실행하세요', { name: added.name });
+    }
+  };
+  const targets = [
+    ['monitoring-agent-linux-amd64', 'Linux x86_64'],
+    ['monitoring-agent-linux-arm64', t('Linux ARM64 (라즈베리파이)')],
+    ['monitoring-agent-linux-armv7', t('Linux ARM 32비트 (라즈베리파이 OS 32비트)')],
+    ['monitoring-agent-darwin-arm64', 'macOS (Apple Silicon)'],
+    ['monitoring-agent-darwin-amd64', 'macOS (Intel)'],
+    ['monitoring-agent-windows-amd64.exe', 'Windows'],
+  ];
+  const available = new Set(tok.downloads || []);
+  const cmd = h('div', { class: 'code' });
+  const note = h('p', { class: 'faint' });
+  let file = targets[0][0];
+  const tabs = targets.map(([f, label]) => h('button', {
+    type: 'button', text: label, onclick: () => { file = f; draw(); },
+  }));
+  // Shell-safe: server, pin and token are URL/base64 characters only.
+  const args = `install --server ${tok.server} --pin '${tok.pin}' --token ${tok.token}`;
+  function draw() {
+    tabs.forEach((b, i) => press(b, targets[i][0] === file));
+    const win = file.endsWith('.exe');
+    const sum = (tok.sha256 || {})[file];
+    const url = `${tok.server}/downloads/${file}`;
+    let text;
+    if (!available.has(file) || !sum) {
+      text = win ? `.\\${file} ${args}` : `sudo ./${file} ${args}`;
+    } else if (win) {
+      // curl.exe (Windows 10 1803+) fetches over the self-signed port; the
+      // SHA-256 check is what makes the file trustworthy.
+      text = `$f="$env:TEMP\\monitoring-agent.exe"; curl.exe -fsSk -o $f ${url}; ` +
+        `if ((Get-FileHash $f -Algorithm SHA256).Hash -ne '${sum}') { Remove-Item $f -ErrorAction SilentlyContinue; throw '${t('내려받은 파일의 SHA-256이 다릅니다').replace(/'/g, '')}' }; ` +
+        `& $f ${args}`;
+    } else {
+      const check = file.includes('darwin') ? 'shasum -a 256 -c' : 'sha256sum -c';
+      text = `f=$(mktemp) && curl -fsSk --pinnedpubkey '${tok.pin}' -o "$f" ${url} && ` +
+        `echo "${sum}  $f" | ${check} && chmod +x "$f" && sudo "$f" ${args}; rm -f "$f"`;
+    }
+    cmd.textContent = text;
+    note.textContent = win
+      ? (available.has(file)
+        ? t('PowerShell을 "관리자 권한으로 실행"한 뒤 붙여넣으세요. 내려받은 파일의 SHA-256을 확인하고, Program Files에 설치해 Windows 서비스로 시작합니다.')
+        : t('이 서버에는 {file} 파일이 없습니다. 실행 파일을 대상 머신에 직접 복사한 뒤 관리자 PowerShell에서 위 명령을 실행하세요.', { file }))
+      : available.has(file)
+      ? t('서버 인증서 지문과 파일의 SHA-256을 확인한 뒤 등록하고 서비스(systemd/launchd)로 시작합니다.')
+      : t('이 서버에는 {file} 파일이 없습니다. 실행 파일을 대상 머신에 직접 복사한 뒤 위 명령을 실행하세요.', { file });
+  }
+  draw();
+  showModal(
+    h('div', { class: 'modal' },
+      h('h1', { text: t('호스트 추가') }),
+      h('p', { class: 'muted' }, t('대상 머신에서 아래 명령을 실행하세요. 토큰은 1회용이며 '),
+        h('b', { text: new Date(tok.expires_at * 1000).toLocaleTimeString(LOCALE) }), t('까지 유효합니다.')),
+      h('div', { class: 'ranges' }, tabs),
+      cmd, note,
+      h('p', { class: 'faint' }, t('에이전트는 수집 포트 '), h('b', { text: tok.server }),
+        t('로 접속합니다. 이 포트는 대상 머신에서 열려 있어야 합니다.')),
+      status,
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', text: t('명령 복사'), onclick: () => navigator.clipboard?.writeText(cmd.textContent) }),
+        h('button', { class: 'btn primary', text: t('닫기'), onclick: closeModal })),
+    ));
+  onOverviewUpdate = watchNewHost; // after showModal, which resets it
+}
+
+// ------------------------------------------------------------- NAS modal --
+
+// openNASModal adds a Synology NAS (hostId empty) or edits its connection.
+async function openNASModal(hostId) {
+  const url = h('input', { type: 'text', placeholder: 'https://nas.lan:5001', autocomplete: 'off' });
+  // http:// sends the DSM admin password in clear text over the network.
+  const httpWarn = h('div', { class: 'field-hint crit', hidden: true,
+    text: t('http:// 주소는 DSM 관리자 비밀번호가 암호화 없이 전송됩니다. 가능하면 https://(기본 5001 포트)를 쓰세요.') });
+  url.addEventListener('input', () => { httpWarn.hidden = !/^\s*http:\/\//i.test(url.value); });
+  const user = h('input', { type: 'text', autocomplete: 'off' });
+  const pass = h('input', { type: 'password', autocomplete: 'new-password' });
+  const err = h('div', { class: 'error' });
+  const pinBox = h('div', { class: 'pin', hidden: true });
+  const btn = h('button', { class: 'btn primary', type: 'submit', text: hostId ? t('저장') : t('추가') });
+  let pin = '';
+  if (hostId) {
+    try { const cur = await api('GET', `/api/nas/${hostId}`); url.value = cur.url; url.dispatchEvent(new Event('input')); user.value = cur.username; pin = cur.pin; }
+    catch (e) { alert(e.message); return; }
+  }
+  const form = h('form', {
+    class: 'modal',
+    async onsubmit(e) {
+      e.preventDefault();
+      err.textContent = '';
+      btn.disabled = true;
+      btn.textContent = t('연결 확인 중…');
+      try {
+        const body = { url: url.value.trim(), username: user.value.trim(), password: pass.value, pin };
+        const res = await fetch(hostId ? `/api/nas/${hostId}` : '/api/nas', {
+          method: hostId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409 && data.fingerprint) {
+          // Self-signed certificate: show it and let the user accept it.
+          pinBox.hidden = false;
+          pinBox.replaceChildren(
+            h('p', {}, t('이 NAS는 자체 서명 인증서를 씁니다. DSM '), h('b', { text: t('제어판 → 보안 → 인증서') }),
+              t('에서 지문(SHA-256)이 같은지 확인한 뒤 신뢰하세요. 이후로는 이 인증서만 허용합니다.')),
+            h('div', { class: 'code', text: data.fingerprint.match(/../g).join(':') }),
+            h('button', { class: 'btn', type: 'button', text: t('이 인증서를 신뢰하고 계속'), onclick: () => { pin = data.fingerprint; pinBox.hidden = true; form.requestSubmit(); } }));
+          return;
+        }
+        if (!res.ok) throw new Error(tServer(data.error) || t('요청 실패 ({n})', { n: res.status }));
+        closeModal();
+        if (!hostId) go(`/hosts/${data.id}`);
+      } catch (ex) { err.textContent = ex.message; }
+      finally { btn.disabled = false; btn.textContent = hostId ? t('저장') : t('추가'); }
+    },
+  },
+    h('h1', { text: hostId ? t('NAS 연결 수정') : t('Synology NAS 추가') }),
+    h('p', { class: 'muted', text: t('NAS에는 아무것도 설치하지 않습니다. 서버가 DSM API로 5초마다(보는 중에는 1초마다) 상태를 읽습니다.') }),
+    h('label', { text: t('DSM 주소') }), url, httpWarn,
+    h('label', { text: t('DSM 계정 (administrators 그룹, 2단계 인증 끔 — 모니터링 전용 계정 권장)') }), user,
+    h('label', { text: hostId ? t('비밀번호 (다시 입력)') : t('비밀번호') }), pass,
+    pinBox, err,
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn', type: 'button', text: t('취소'), onclick: closeModal }), btn),
+  );
+  showModal(form);
+  (hostId ? pass : url).focus();
+}
+
+// ------------------------------------------------------------------ charts --
+
+const css = getComputedStyle(document.documentElement);
+// Reading the live computed style after DOM writes forces a style recalc, and
+// sparklines ask for colours every second: cache them until the theme changes.
+const colorCache = new Map();
+const color = n => {
+  let v = colorCache.get(n);
+  if (v === undefined) { v = css.getPropertyValue(n).trim(); colorCache.set(n, v); }
+  return v;
+};
+
+// histGaps inserts a null row wherever stored rows are more than two steps
+// apart (host off, agent or server down), so charts show the hole instead of
+// a straight line across it. keys are the columns that are plotted.
+function histGaps(d, keys) {
+  const step = d?.step;
+  if (!step || !d.ts?.length) return d;
+  const out = { ...d, ts: [] };
+  for (const k of keys) out[k] = [];
+  d.ts.forEach((ts, i) => {
+    if (i && ts - d.ts[i - 1] > 2 * step) {
+      out.ts.push(d.ts[i - 1] + step);
+      for (const k of keys) out[k].push(null);
+    }
+    out.ts.push(ts);
+    for (const k of keys) out[k].push(d[k]?.[i] ?? null);
+  });
+  return out;
+}
+
+// liveGap does the same for a live buffer before a point at t (seconds) is
+// added: a hole longer than three intervals is an outage. The limit is at
+// least 6 s, so the switch between 1 s and 5 s sampling is not one, and at
+// most 15 s (agents never sample slower than every 5 s).
+function liveGap(buf, t) {
+  const n = buf.ts.length;
+  if (!n) return;
+  const last = buf.ts[n - 1], step = n > 1 ? Math.min(last - buf.ts[n - 2], 5) : 0;
+  if (t - last <= Math.max(3 * step, 6)) return;
+  for (const k of Object.keys(buf)) buf[k].push(k === 'ts' ? (last + t) / 2 : null);
+}
+
+// 24-hour Korean-style time labels; the first label of each day carries the date.
+const pad2 = n => String(n).padStart(2, '0');
+function timeAxis(u, splits, axisIdx, space, incr) {
+  let lastDay = '';
+  return splits.map(t => {
+    const d = new Date(t * 1000);
+    const day = `${d.getMonth() + 1}/${d.getDate()}`;
+    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    let label = incr >= 86400 ? day : incr < 60 ? `${hm}:${pad2(d.getSeconds())}` : hm;
+    if (incr < 86400 && day !== lastDay) {
+      label = lastDay === '' && incr < 3600 ? label : `${day}\n${label}`;
+      lastDay = day;
+    }
+    return label;
+  });
+}
+function legendTime(v) {
+  if (v == null) return '–';
+  const d = new Date(v * 1000);
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+// yRange: [min, max] fixed, or a number = smallest top of an auto scale (so a
+// flat-zero series does not get 0 / 0.5 / 1 B/s ticks).
+function makeChart(el, series, yFmt, yRange) {
+  const floor = typeof yRange === 'number' ? yRange : 1;
+  const axis = {
+    stroke: color('--muted'),
+    grid: { stroke: color('--line'), width: 1 },
+    ticks: { stroke: color('--line'), width: 1 },
+    font: '11px ' + color('--mono'),
+  };
+  const opts = {
+    width: el.clientWidth || 400,
+    height: 180,
+    cursor: { drag: { x: false, y: false } },
+    legend: { live: true },
+    scales: { x: { time: true }, y: Array.isArray(yRange) ? { range: yRange } : { range: (u, min, max) => [0, Math.max(max, floor) * 1.1] } },
+    axes: [{ ...axis, values: timeAxis }, { ...axis, size: 70, values: (u, vals) => vals.map(yFmt) }],
+    series: [{ label: t('시각'), value: (u, v) => legendTime(v) },
+      ...series.map((s, i) => ({
+        label: s.label,
+        stroke: s.color || (i === 0 ? color('--c1') : color('--c2')),
+        width: s.faint ? 1 : 1.5,
+        dash: s.faint ? [3, 3] : undefined,
+        fill: s.fill ? color(i === 0 ? '--c1-fill' : '--c2-fill') : undefined,
+        spanGaps: false,
+        points: { show: false },
+        value: (u, v) => yFmt(v),
+      }))],
+  };
+  const u = new uPlot(opts, [[], ...series.map(() => [])], el);
+  const ro = new ResizeObserver(() => u.setSize({ width: el.clientWidth, height: 180 }));
+  ro.observe(el);
+  return { u, destroy() { ro.disconnect(); u.destroy(); } };
+}
+
+// factList is the "label value" line under a detail page's title. set()
+// shows a fact that has a value, hides one without, and rewrites only text
+// that changed (so a selected IP can still be copied).
+function factList(defs) {
+  const items = {};
+  const el = h('div', { class: 'facts' }, defs.map(([k, label]) => {
+    const b = h('b');
+    items[k] = { span: h('span', { hidden: true }, `${label} `, b), b };
+    return items[k].span;
+  }));
+  return {
+    el,
+    set(k, v) { const x = items[k]; showEl(x.span, !!v); if (v) setText(x.b, v); },
+  };
+}
+
+// statTiles are the big numbers of a detail page: a value and an optional
+// small line under it, patched in place every second.
+function statTiles(defs) {
+  const tiles = {};
+  const el = h('div', { class: 'stats' }, defs.map(([k, label]) => {
+    const main = document.createTextNode(''), small = h('small', { hidden: true });
+    const box = h('div', { class: 'stat' }, h('div', { class: 'k', text: label }), h('div', { class: 'v' }, main, small));
+    tiles[k] = { box, main, small };
+    return box;
+  }));
+  return {
+    el,
+    tiles,
+    set(k, main, small) {
+      const x = tiles[k];
+      if (x.main.nodeValue !== main) x.main.nodeValue = main;
+      showEl(x.small, !!small);
+      if (small) setText(x.small, small);
+    },
+  };
+}
+
+// ------------------------------------------------------------ host detail --
+
+const RANGES = [['live', t('실시간')], ['1h', t('1시간')], ['6h', t('6시간')], ['24h', t('24시간')], ['7d', t('7일')], ['30d', t('30일')], ['1y', t('1년')]];
+const LIVE_WINDOW = 600; // seconds
+
+async function pageHost(id) {
+  const gen = renderGen;
+  let detail;
+  try { detail = await api('GET', `/api/hosts/${id}`); }
+  catch (e) { if (!stale(gen)) $app.append(h('div', { class: 'empty', text: e.message })); return; }
+  if (stale(gen)) return;
+
+  let range = 'live';
+  let memTotal = detail.static?.mem_total || detail.mem_total || 0;
+  const cleanups = [];
+
+  // ---- header
+  const dot = h('span', { class: 'status' });
+  const title = h('h1');
+  const osTag = h('span', { class: 'os-tag', text: fmt.osLabel(detail.os) || '?' });
+  const rangeBtns = RANGES.map(([k, label]) => h('button', { type: 'button', text: label, onclick: () => setRange(k) }));
+  const keyBtn = h('button', { class: 'btn', onclick: rotateKey });
+  const showKey = pending => {
+    keyBtn.textContent = pending ? t('키 교체 대기 중') : t('비밀키 재발급');
+    keyBtn.disabled = !!pending;
+    keyBtn.title = pending ? t('에이전트가 다음 전송 때 새 키로 바꿉니다') : '';
+  };
+  showKey(detail.key_pending);
+  $app.append(h('div', { class: 'crumbs' }, h('a', { href: '/', 'data-link': true, text: t('← 호스트') })));
+  $app.append(h('div', { class: 'page-head' },
+    h('div', { class: 'title' }, dot, title, osTag),
+    h('span', { class: 'spacer' }),
+    h('div', { class: 'ranges' }, rangeBtns),
+    detail.source === 'synology' ? h('button', { class: 'btn', text: t('NAS 연결 수정'), onclick: () => openNASModal(id) }) : null,
+    detail.source ? null : keyBtn,
+    h('button', { class: 'btn', text: t('이름 변경'), onclick: rename }),
+    h('button', { class: 'btn danger', text: t('삭제'), onclick: remove }),
+  ));
+  const alertBox = h('div', { class: 'alert-box', hidden: true });
+  const skewBox = h('div', { class: 'warn-box', hidden: true });
+  $app.append(alertBox, skewBox);
+
+  async function rename() {
+    const name = prompt(t('새 이름'), title.textContent);
+    if (!name || !name.trim()) return;
+    try { await api('PATCH', `/api/hosts/${id}`, { name: name.trim() }); title.textContent = name.trim(); }
+    catch (e) { alert(e.message); }
+  }
+  async function rotateKey() {
+    if (!confirm(t('"{name}"의 비밀키를 새로 발급할까요?\n에이전트가 다음 전송 때 새 키를 받아 저장하고, 그 순간부터 이전 키는 쓸 수 없습니다. 재설치는 필요 없습니다.\n유출된 키의 사본은 이것으로 막히지만, 누군가 그 키로 이미 전송하고 있다면 새 키를 먼저 받아 갈 수 있습니다. 침해가 의심되면 호스트를 삭제하고 다시 등록하세요.', { name: title.textContent }))) return;
+    try { await api('POST', `/api/hosts/${id}/rotate-key`); showKey(true); }
+    catch (e) { alert(e.message); }
+  }
+  async function remove() {
+    if (!confirm(t('"{name}"를 삭제할까요?\n기록도 모두 지워지고, 이 호스트의 에이전트는 다시 등록해야 합니다.', { name: title.textContent }))) return;
+    try { await api('DELETE', `/api/hosts/${id}`); go('/'); }
+    catch (e) { alert(e.message); }
+  }
+
+  // ---- facts & stats (built once; renderDetail only changes their text)
+  const facts = factList([['os', 'OS'], ['cpu', 'CPU'], ['mem', t('메모리')], ['up', t('가동')], ['ip', 'IP'],
+    ['agent', t('에이전트')], ['state', t('상태')]]);
+  const stats = statTiles([['cpu', 'CPU'], ['mem', t('메모리')], ['load', t('부하 (1분)')], ['temp', t('CPU 온도')],
+    ['net', t('네트워크 ↓/↑')], ['disk', t('디스크 읽기/쓰기')], ['power', t('전력')]]);
+  $app.append(facts.el, stats.el);
+
+  // ---- charts
+  const chartDefs = [
+    { key: 'cpu', title: 'CPU', yFmt: pctAxis, yRange: [0, 100], series: [{ label: 'CPU', fill: true }] },
+    { key: 'mem', title: t('메모리'), yFmt: pctAxis, yRange: [0, 100], series: [{ label: t('사용률'), fill: true }] },
+    { key: 'net', title: t('네트워크'), yFmt: fmt.rate, yRange: 10240, series: [{ label: t('수신'), fill: true }, { label: t('송신') }] },
+    { key: 'disk', title: t('디스크 I/O'), yFmt: fmt.rate, yRange: 10240, series: [{ label: t('읽기'), fill: true }, { label: t('쓰기') }] },
+    { key: 'temp', title: t('CPU 온도'), yFmt: v => v == null ? '–' : `${v.toFixed(0)}°C`, series: [{ label: t('온도') }] },
+  ];
+  const charts = {};
+  const chartGrid = h('div', { class: 'charts' });
+  $app.append(chartGrid);
+  for (const d of chartDefs) {
+    const box = h('div', { class: 'chart' });
+    const now = h('span', { class: 'now' });
+    const wrap = h('div', { class: 'chart-box' }, h('h3', {}, d.title, now), box);
+    chartGrid.append(wrap);
+    charts[d.key] = { ...d, wrap, now, c: makeChart(box, d.series, d.yFmt, d.yRange) };
+    cleanups.push(() => charts[d.key].c.destroy());
+  }
+
+  // ---- cores, disks, nics, sensors
+  const coresEl = h('div');
+  const coresAvg = h('span', { class: 'muted num' });
+  const coresPanel = h('div', { class: 'panel' },
+    h('div', { class: 'panel-head' }, h('h2', { text: t('코어별 사용률') }), h('span', { class: 'spacer' }), coresAvg), coresEl);
+  let coresKey = '', coreTiles = [], groupAvg = [];
+  // Hybrid CPUs (Apple Silicon, Intel 12th gen+) are shown per core type.
+  function renderCores(cores, kinds) {
+    const key = `${cores.length}:${kinds || ''}`;
+    if (key !== coresKey) {
+      coresKey = key;
+      coreTiles = []; groupAvg = [];
+      const groups = kinds && kinds.length === cores.length
+        ? [['P', t('성능 코어')], ['E', t('효율 코어')]].filter(([k]) => kinds.includes(k))
+        : [[null, '']];
+      coresEl.replaceChildren(...groups.map(([k, label]) => {
+        const idx = cores.map((_, i) => i).filter(i => !k || kinds[i] === k);
+        const avg = h('b', { class: 'num' });
+        groupAvg.push({ idx, avg });
+        const grid = h('div', { class: 'cores' }, idx.map(i => {
+          const val = h('span', { class: 'num' });
+          const fill = h('i');
+          const bar = h('div', { class: 'bar' }, fill);
+          coreTiles[i] = { val, fill, bar };
+          return h('div', { class: `core ${k ? `kind-${k}` : ''}` },
+            h('div', { class: 'core-top' }, h('span', { class: 'core-id', text: k ? `${k}${i}` : `#${i}` }), val), bar);
+        }));
+        return h('div', { class: 'core-group' },
+          label ? h('div', { class: 'core-group-head' }, h('span', { class: `core-kind kind-${k}`, text: k }),
+            h('span', { text: t('{label} {n}개', { label, n: idx.length }) }), h('span', { class: 'muted' }, t('평균 '), avg)) : null,
+          grid);
+      }));
+    }
+    cores.forEach((v, i) => {
+      const t = coreTiles[i];
+      setText(t.val, `${v.toFixed(0)}%`);
+      const w = `${Math.max(0, Math.min(100, v)).toFixed(1)}%`, cls = `bar ${level(v)}`;
+      if (t.w !== w) { t.fill.style.width = w; t.w = w; }
+      if (t.bar.className !== cls) t.bar.className = cls;
+    });
+    for (const g of groupAvg) setText(g.avg, fmt.pct(g.idx.reduce((a, i) => a + cores[i], 0) / g.idx.length));
+    setText(coresAvg, cores.length ? t('{n}스레드 평균 {p}', { n: cores.length, p: fmt.pct(cores.reduce((a, b) => a + b, 0) / cores.length) }) : '');
+  }
+  const diskBody = h('tbody');
+  const nicBody = h('tbody');
+  const sensorBody = h('tbody');
+  const sensorPanel = h('div', { class: 'panel' }, h('h2', { text: t('센서') }),
+    tbl(h('thead', {}, h('tr', {}, h('th', { text: t('이름') }), h('th', { class: 'r', text: t('값') }))), sensorBody));
+  // tbl(): long mounts and addresses scroll inside the panel on phones
+  // instead of widening the page.
+  $app.append(coresPanel, h('div', { class: 'two-col' },
+    h('div', { class: 'panel' }, h('h2', { text: t('디스크') }), tbl(
+      h('thead', {}, h('tr', {}, [t('마운트'), t('장치'), t('파일시스템')].map(t => h('th', { text: t })),
+        h('th', { class: 'r', text: t('사용') }), h('th', { class: 'r', text: t('전체#size') }), h('th', { class: 'r', text: '%' }))), diskBody)),
+    h('div', { class: 'panel' }, h('h2', { text: t('네트워크 인터페이스') }), tbl(
+      h('thead', {}, h('tr', {}, [t('이름'), t('주소')].map(t => h('th', { text: t })),
+        h('th', { class: 'r', text: '↓' }), h('th', { class: 'r', text: '↑' }))), nicBody)),
+  ), sensorPanel);
+
+  const thr = (...cols) => h('thead', {}, h('tr', {}, cols.map(([t, r]) => h('th', { class: r ? 'r' : null, text: t }))));
+  const gpuBody = h('tbody');
+  const gpuPanel = h('div', { class: 'panel', hidden: true }, h('h2', { text: 'GPU' }),
+    tbl(thr([t('이름')], [t('사용률'), 1], [t('메모리'), 1], [t('온도'), 1], [t('전력'), 1]), gpuBody));
+  const smartBody = h('tbody');
+  const smartPanel = h('div', { class: 'panel', hidden: true }, h('h2', { text: t('디스크 상태 (S.M.A.R.T.)') }),
+    tbl(thr([t('장치')], [t('모델')], [t('상태')], [t('온도'), 1], [t('사용 시간'), 1], [t('수명 사용'), 1], [t('불량/재할당'), 1]), smartBody));
+  $app.append(gpuPanel, smartPanel);
+
+
+  // ---- live buffers
+  const live = { ts: [], cpu: [], mem: [], temp: [], rx: [], tx: [], dr: [], dw: [] };
+  let lastTS = 0;
+
+  function pushLive(s) {
+    const t = s.ts / 1000;
+    if (s.ts <= lastTS) return;
+    lastTS = s.ts;
+    liveGap(live, t);
+    live.ts.push(t); live.cpu.push(s.cpu); live.mem.push(memPct(s.mem_used, memTotal));
+    live.temp.push(s.temp_cpu ?? null); live.rx.push(s.net_rx); live.tx.push(s.net_tx);
+    live.dr.push(s.disk_r); live.dw.push(s.disk_w);
+    trimWindow(live, t);
+  }
+
+  // seedLive adds the server's recent window (only points newer than the
+  // buffer's last one), at page load and after the stream was closed.
+  async function seedLive() {
+    let r;
+    try { r = await api('GET', `/api/hosts/${id}/recent`); } catch (_) { return; } // charts start empty
+    if (!r?.ts) return;
+    r.ts.forEach((ts, i) => pushLive({ ts, cpu: r.cpu[i], mem_used: r.mem[i], temp_cpu: r.temp?.[i],
+      net_rx: r.net_rx?.[i], net_tx: r.net_tx?.[i], disk_r: r.disk_r?.[i], disk_w: r.disk_w?.[i] }));
+  }
+  await seedLive();
+  if (stale(gen)) { cleanups.forEach(fn => fn()); return; }
+
+  // ---- history
+  const HIST_KEYS = ['cpu', 'mem', 'net_rx', 'net_tx', 'disk_r', 'disk_w', 'temp'];
+  let hist = null, histSeq = 0;
+  async function loadHistory() {
+    // A slow answer for a range the user has already left must not be drawn.
+    const want = range, seq = ++histSeq;
+    let data = null;
+    try { data = histGaps(await api('GET', `/api/hosts/${id}/history?range=${want}`), HIST_KEYS); }
+    catch (_) { data = null; }
+    if (stale(gen) || seq !== histSeq || range !== want) return;
+    hist = data;
+    refreshCharts();
+  }
+
+  function refreshCharts() {
+    const set = (key, data) => charts[key].c.u.setData(data);
+    if (range === 'live') {
+      set('cpu', [live.ts, live.cpu]);
+      set('mem', [live.ts, live.mem]);
+      set('net', [live.ts, live.rx, live.tx]);
+      set('disk', [live.ts, live.dr, live.dw]);
+      set('temp', [live.ts, live.temp]);
+    } else {
+      // Nothing yet (loading) or a failed load: empty charts, never another range's data.
+      const c = k => hist?.[k] || [];
+      set('cpu', [c('ts'), c('cpu')]);
+      set('mem', [c('ts'), c('mem')]);
+      set('net', [c('ts'), c('net_rx'), c('net_tx')]);
+      set('disk', [c('ts'), c('disk_r'), c('disk_w')]);
+      set('temp', [c('ts'), c('temp')]);
+      if (!hist) return; // keep the temperature chart's visibility while loading
+    }
+    showEl(charts.temp.wrap, (range === 'live' ? live.temp : hist.temp || []).some(v => v != null));
+  }
+
+  function setRange(k) {
+    range = k;
+    rangeBtns.forEach((b, i) => press(b, RANGES[i][0] === k));
+    if (k !== 'live') { hist = null; loadHistory(); }
+    refreshCharts();
+  }
+
+  // ---- render detail
+  function renderDetail(d) {
+    const st = d.static;
+    if (st?.mem_total) memTotal = st.mem_total;
+    dot.classList.toggle('on', d.online);
+    if (keyBtn.disabled !== !!d.key_pending) showKey(d.key_pending);
+    renderAlertList(alertBox, [...(d.alerts || []), ...(d.source_err ? [d.source_err] : [])]);
+    showEl(skewBox, !!d.skew_sec);
+    if (d.skew_sec) setText(skewBox, clockSkewText(d.skew_sec));
+    setText(title, d.name);
+    document.title = `${d.name} · Monitoring`;
+
+    const addrs = (st?.nics || []).filter(n => !n.virtual).flatMap(n => n.addrs.filter(a => !a.startsWith('fe80')).map(a => a.split('/')[0]));
+    facts.set('os', st?.os_version || fmt.osLabel(st?.os));
+    facts.set('cpu', st ? t('{model} · {c}코어 {th}스레드', { model: st.cpu_model, c: st.cpu_cores || '?', th: st.cpu_threads }) : '');
+    facts.set('mem', st ? fmt.bytes(st.mem_total) : '');
+    facts.set('up', fmt.dur(d.uptime));
+    facts.set('ip', addrs.join(', '));
+    facts.set('agent', st?.agent_version);
+    facts.set('state', d.online ? t('수신 중') : t('오프라인 · {ago}', { ago: fmt.ago(d.last_seen) }));
+
+    const s = d.sample;
+    const sv = stats.set;
+    sv('cpu', s ? fmt.pct(s.cpu) : '–', s?.mhz ? `${(s.mhz / 1000).toFixed(2)} GHz` : '');
+    sv('mem', s ? fmt.pct(memPct(s.mem_used, memTotal)) : '–', s ? `${fmt.bytes(s.mem_used)} / ${fmt.bytes(memTotal)}` : '');
+    sv('load', s?.load ? s.load[0].toFixed(2) : '–', s?.load ? `${s.load[1].toFixed(2)} · ${s.load[2].toFixed(2)}` : '');
+    sv('temp', fmt.temp(s?.temp_cpu));
+    sv('net', s ? `↓ ${fmt.rate(s.net_rx)}` : '–', s ? `↑ ${fmt.rate(s.net_tx)}` : '');
+    sv('disk', s ? `R ${fmt.rate(s.disk_r)}` : '–', s ? `W ${fmt.rate(s.disk_w)}` : '');
+    sv('power', fmt.watts(s?.power_w));
+    const box = k => stats.tiles[k].box;
+    const lv = (k, v, warn, crit) => {
+      box(k).classList.toggle('warn', v != null && v >= warn && v < crit);
+      box(k).classList.toggle('crit', v != null && v >= crit);
+    };
+    lv('cpu', s?.cpu, 75, 90); lv('mem', s && memPct(s.mem_used, memTotal), 75, 90); lv('temp', s?.temp_cpu, 75, 85);
+    showEl(box('temp'), s?.temp_cpu != null);
+    showEl(box('power'), s?.power_w != null);
+    showEl(box('load'), !!s?.load);
+    for (const c of Object.values(charts)) {
+      const last = { cpu: s && fmt.pct(s.cpu), mem: s && fmt.pct(memPct(s.mem_used, memTotal)),
+        net: s && `↓${fmt.rate(s.net_rx)} ↑${fmt.rate(s.net_tx)}`, disk: s && `R ${fmt.rate(s.disk_r)} W ${fmt.rate(s.disk_w)}`,
+        temp: s && fmt.temp(s.temp_cpu) }[c.key];
+      setText(c.now, range === 'live' && last ? last : '');
+    }
+
+    // cores
+    const cores = s?.cores || [];
+    showEl(coresPanel, cores.length > 0);
+    if (cores.length) renderCores(cores, st?.core_kinds);
+
+    // Disks at 75 % or more are coloured like the meters (warn, crit).
+    syncRows(diskBody, (d.disks || []).map(x => {
+      const p = x.total ? x.used / x.total * 100 : 0;
+      return [x.mount, x.mount, [x.device, 'muted'], [x.fs, 'muted'],
+        [fmt.bytes(x.used), 'r num'], [fmt.bytes(x.total), 'r num'], [fmt.pct(p), `r num ${level(p)}`.trim()]];
+    }));
+
+    const rates = new Map((s?.nics || []).map(n => [n.name, n]));
+    const routable = n => n.addrs.some(a => !a.startsWith('fe80') && !a.startsWith('169.254'));
+    // Container veths are shown per container below; keep this table to real links and bridges.
+    const nics = (st?.nics || []).filter(n => !n.name.startsWith('veth') && (rates.has(n.name) || (!n.virtual && routable(n))));
+    syncRows(nicBody, nics.map(n => {
+      const r = rates.get(n.name);
+      const addr = n.addrs.filter(a => !a.startsWith('fe80')).join(', ') || (n.mac || '');
+      return [n.name, n.name + (n.speed_mbps ? ` (${n.speed_mbps >= 1000 ? n.speed_mbps / 1000 + 'G' : n.speed_mbps + 'M'})` : ''),
+        [addr, 'muted ellipsis', addr], [r ? fmt.rate(r.rx) : '', 'r num'], [r ? fmt.rate(r.tx) : '', 'r num']];
+    }));
+
+    const sensors = [...(s?.temps || []).map(x => [tServer(x.label), fmt.temp(x.c)]), ...(s?.fans || []).map(f => [tServer(f.label), `${f.rpm} RPM`])];
+    showEl(sensorPanel, sensors.length > 0);
+    syncRows(sensorBody, sensors.map(([k, v]) => [k, k, [v, 'r num']]));
+
+    const gpus = s?.gpus || [];
+    showEl(gpuPanel, gpus.length > 0);
+    syncRows(gpuBody, gpus.map(g => [g.name, g.name, [fmt.pct(g.util), 'r num'],
+      [g.mem_total ? `${fmt.bytes(g.mem_used)} / ${fmt.bytes(g.mem_total)}` : '–', 'r num'],
+      [fmt.temp(g.temp), 'r num'], [fmt.watts(g.power_w), 'r num']]));
+
+    const smart = d.smart || [];
+    showEl(smartPanel, smart.length > 0);
+    const opt = (v, f) => v == null ? '–' : f(v);
+    syncRows(smartBody, smart.map(x => {
+      const bad = [x.media_errors, x.reallocated, x.pending].filter(v => v != null);
+      const state = x.standby ? [t('대기 중 (깨우지 않음)'), 'faint']
+        : x.healthy == null ? '–' : [x.healthy ? t('정상') : t('검사 실패'), x.healthy ? 'ok' : 'crit'];
+      return [x.device, x.device, [x.model, x.protocol].filter(Boolean).join(' · '), state,
+        [opt(x.temp, fmt.temp), 'r num'],
+        [opt(x.power_on_hours, v => t('{n}시간', { n: v.toLocaleString(LOCALE) })), 'r num'],
+        [opt(x.percent_used, v => `${v}%`), 'r num'],
+        [bad.length ? bad.reduce((a, b) => a + b, 0).toLocaleString(LOCALE) : '–', bad.some(v => v > 0) ? 'r num crit' : 'r num']];
+    }));
+
+    // The live buffer keeps filling while a history range is shown, so going
+    // back to Live shows the whole window without a jump.
+    if (s) { pushLive(s); if (range === 'live') refreshCharts(); }
+  }
+
+  renderDetail(detail);
+  setRange('live');
+  const close = openStream(id, {
+    host: renderDetail,
+    gone: () => go('/'),
+  }, async () => { await seedLive(); if (range === 'live') refreshCharts(); });
+  teardown = () => { close(); cleanups.forEach(fn => fn()); document.title = 'Monitoring'; };
+}
+
+// ----------------------------------------------------------------- docker --
+
+// trimWindow drops points older than the live window from column buffers.
+function trimWindow(buf, now) {
+  let cut = 0;
+  while (cut < buf.ts.length && buf.ts[cut] < now - LIVE_WINDOW) cut++;
+  if (cut) for (const k of Object.keys(buf)) buf[k].splice(0, cut);
+}
+
+const SPARK_POINTS = 120; // two minutes at 1 s
+
+// sparkSlots turns recent points (ts in ms) into SPARK_POINTS one-second
+// slots ending at the newest point. A sample covers the time since the one
+// before it, so a 5 s sample (nobody was watching) fills its five slots and
+// two minutes stay two minutes wide. After a hole longer than that a sample
+// covers only its own second, and the hole stays empty (null).
+function sparkSlots(ts, vals) {
+  const out = [];
+  if (!ts?.length || !vals) return out;
+  const end = ts[ts.length - 1];
+  let k = 0;
+  for (let i = 0; i < SPARK_POINTS; i++) {
+    const slot = end - (SPARK_POINTS - 1 - i) * 1000;
+    while (k < ts.length && ts[k] < slot - 500) k++;
+    if (k >= ts.length) { out.push(null); continue; }
+    const step = k ? ts[k] - ts[k - 1] : 0;
+    const covers = step > 0 && step <= 5500 ? step : 1000;
+    out.push(ts[k] - slot <= covers - 500 ? vals[k] ?? null : null);
+  }
+  return out;
+}
+
+// Card sparklines stretch with the card. Their size comes from one shared
+// ResizeObserver instead of reading clientWidth on every draw, which forced a
+// layout per card every second; table sparklines are fixed (canvas.spark).
+const sparkSizes = new WeakMap(); // canvas -> { w, h, redraw }
+const sparkRO = new ResizeObserver(entries => {
+  for (const e of entries) {
+    const s = sparkSizes.get(e.target);
+    if (!s) continue;
+    if (!e.target.isConnected) { sparkRO.unobserve(e.target); continue; } // card removed
+    s.w = e.contentRect.width; s.h = e.contentRect.height;
+    s.redraw();
+  }
+});
+
+// sparkline draws a tiny area chart on a canvas (cheaper than a uPlot per row).
+// floor is the smallest top of the scale (100 for percentages).
+function sparkline(cssVar, cls) {
+  const card = cls === 'card';
+  const el = h('canvas', { class: card ? '' : 'spark' });
+  let last = null; // arguments of the last draw, for redrawing after a resize
+  const size = card ? { w: 0, h: 0, redraw: () => last && draw(...last) } : { w: 90, h: 22 };
+  if (card) { sparkSizes.set(el, size); sparkRO.observe(el); }
+  function draw(values, floor, lvl, cssOverride) {
+    last = [values, floor, lvl, cssOverride];
+    const w = size.w, hh = size.h;
+    if (!w || !hh) return; // not laid out yet: the observer draws it
+    const dpr = window.devicePixelRatio || 1;
+    if (el.width !== Math.round(w * dpr) || el.height !== Math.round(hh * dpr)) { el.width = Math.round(w * dpr); el.height = Math.round(hh * dpr); }
+    const g = el.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, hh);
+    const nums = values.filter(v => v != null);
+    if (!nums.length) return;
+    const max = floor >= 100 ? 100 : Math.max(floor, ...nums) * 1.1;
+    const x = i => (i + SPARK_POINTS - values.length) / (SPARK_POINTS - 1) * w;
+    const y = v => hh - 1 - Math.min(v, max) / max * (hh - 2);
+    const stroke = color(lvl === 'crit' ? '--crit' : lvl === 'warn' ? '--warn' : cssOverride || cssVar);
+    // Contiguous runs, so gaps (offline, stopped) stay gaps.
+    const runs = [];
+    let cur = null;
+    values.forEach((v, i) => {
+      if (v == null) { cur = null; return; }
+      if (!cur) { cur = []; runs.push(cur); }
+      cur.push([x(i), y(v)]);
+    });
+    for (const run of runs) {
+      g.beginPath();
+      run.forEach(([px, py], i) => i ? g.lineTo(px, py) : g.moveTo(px, py));
+      g.strokeStyle = stroke; g.lineWidth = 1.3; g.stroke();
+      if (!card) continue; // table rows: line only
+      g.lineTo(run[run.length - 1][0], hh); g.lineTo(run[0][0], hh); g.closePath();
+      g.globalAlpha = 0.14; g.fillStyle = stroke; g.fill(); g.globalAlpha = 1;
+    }
+  }
+  return { el, draw };
+}
+
+const ctrHref = (hostId, name) => `/hosts/${hostId}/containers/${encodeURIComponent(name)}`;
+
+// containerTable lists one host's containers with live sparklines. Rows are
+// kept by name so the canvases survive the per-second updates.
+function containerTable(hostId) {
+  const cols = [
+    ['name', t('이름')], ['image', t('이미지')], ['state', t('상태')], ['cpu', 'CPU', true], ['cpu_t', '', true, true],
+    ['mem_used', t('메모리'), true], ['mem_t', '', true, true], ['net', t('네트워크 ↓/↑'), true], ['blk', t('디스크 R/W'), true], ['pids', 'PID', true]];
+  // Default: PID count ascending (then name). The order is computed only when
+  // the sort column or the set of containers changes, never on the 1 s
+  // updates, so rows stay where they are.
+  let sortKey = 'pids', sortAsc = true, list = [], memTotal = 0, lastTS = 0, prevTS = 0, threads = 0;
+  let order = [], orderKey = '';
+  const hist = new Map(); // name -> {cpu: [], mem: []}
+  const rows = new Map();
+  // Sortable headers hold a button, so they work from the keyboard too.
+  const head = h('tr', {}, cols.map(([k, label, num, noSort]) => h('th', { class: num ? 'r' : null, 'data-k': k },
+    noSort ? label : h('button', {
+      type: 'button', class: 'sort', text: label,
+      onclick: () => { if (sortKey === k) sortAsc = !sortAsc; else { sortKey = k; sortAsc = !num; } orderKey = ''; draw(); },
+    }))));
+  const body = h('tbody');
+  const el = h('div', { class: 'table-wrap' }, h('table', { class: 'ctr-table' }, h('thead', {}, head), body));
+
+  function series(name) {
+    let x = hist.get(name);
+    if (!x) { x = { cpu: [], mem: [] }; hist.set(name, x); }
+    return x;
+  }
+  function record(containers, ts) {
+    if (!ts || ts <= lastTS) return;
+    // The stream was closed or the host silent: leave a gap, not a joined
+    // line. Like liveGap: more than three steps (step capped at 5 s, so the
+    // limit is 6 to 15 s), so 5 s and 10 s cadences (DB busy) are no outage.
+    const step = prevTS ? Math.min(lastTS - prevTS, 5000) : 0;
+    const gap = lastTS && ts - lastTS > Math.max(3 * step, 6000);
+    prevTS = lastTS;
+    lastTS = ts;
+    const running = new Map(containers.filter(c => c.state === 'running').map(c => [c.name, c]));
+    for (const name of running.keys()) series(name);
+    for (const [name, x] of hist) {
+      if (gap) { x.cpu.push(null); x.mem.push(null); }
+      // partial: this tick's numbers are unknown, not zero.
+      const c = running.get(name), ok = c && !c.partial;
+      x.cpu.push(ok ? c.cpu : null); x.mem.push(ok ? c.mem_used : null);
+      while (x.cpu.length > SPARK_POINTS) { x.cpu.shift(); x.mem.shift(); }
+    }
+  }
+
+  function row(name) {
+    let r = rows.get(name);
+    if (r) return r;
+    const cells = cols.map(([, , num]) => h('td', { class: num ? 'r num' : '' }));
+    const link = h('a', { href: ctrHref(hostId, name), 'data-link': true, text: name });
+    cells[0].append(link);
+    cells[1].className = 'ellipsis muted';
+    const cpuSpark = sparkline('--c1'), memSpark = sparkline('--c2');
+    cells[4].append(cpuSpark.el); cells[6].append(memSpark.el);
+    cells[4].className = cells[6].className = 'spark-cell';
+    const tr = h('tr', { class: 'clickable', onclick: e => { if (!e.target.closest('a')) go(ctrHref(hostId, name)); } }, cells);
+    r = { tr, cells, cpuSpark, memSpark };
+    rows.set(name, r);
+    return r;
+  }
+
+  function draw() {
+    const byName = new Map(list.map(c => [c.name, c]));
+    const key = `${sortKey}:${sortAsc}:${list.map(c => `${c.name}/${c.state}`).sort().join(',')}`;
+    if (key !== orderKey) {
+      // A partial reading has null numbers: sort it as 0, not as text.
+      const val = c => ({ net: c.net_rx + c.net_tx, blk: c.blk_r + c.blk_w }[sortKey] ?? c[sortKey] ?? (c.partial ? 0 : ''));
+      order = list.slice().sort((a, b) => {
+        const run = (b.state === 'running') - (a.state === 'running');
+        if (run) return run; // stopped containers last
+        const x = val(a), y = val(b);
+        const r = typeof x === 'string' ? String(x).localeCompare(String(y)) : (x || 0) - (y || 0);
+        return (sortAsc ? r : -r) || a.name.localeCompare(b.name);
+      }).map(c => c.name);
+      orderKey = key;
+    }
+    const sorted = order.map(n => byName.get(n)).filter(Boolean);
+    for (const th of head.children) {
+      const on = th.dataset.k === sortKey;
+      th.classList.toggle('sorted', on);
+      th.classList.toggle('asc', on && sortAsc);
+      if (on) th.setAttribute('aria-sort', sortAsc ? 'ascending' : 'descending');
+      else th.removeAttribute('aria-sort');
+    }
+    const seen = new Set();
+    sorted.forEach((c, i) => {
+      seen.add(c.name);
+      const r = row(c.name), run = c.state === 'running', t = r.cells;
+      // A partial reading (stats read failed, no previous value for a rate)
+      // shows "–" instead of zeros.
+      const val = f => !run ? '' : c.partial ? '–' : f();
+      setText(t[1], c.image);
+      if (t[1].title !== c.image) t[1].title = c.image;
+      setText(t[2], c.state);
+      const stCls = run ? 'state-running' : 'state-other';
+      if (t[2].className !== stCls) t[2].className = stCls;
+      setText(t[3], val(() => fmt.pct(cpuShare(c.cpu, threads))));
+      setText(t[5], val(() => c.mem_limit && c.mem_limit < memTotal ? `${fmt.bytes(c.mem_used)} / ${fmt.bytes(c.mem_limit)}` : fmt.bytes(c.mem_used)));
+      setText(t[7], val(() => `${fmt.rate(c.net_rx)} / ${fmt.rate(c.net_tx)}`));
+      setText(t[8], val(() => `${fmt.rate(c.blk_r)} / ${fmt.rate(c.blk_w)}`));
+      setText(t[9], val(() => String(c.pids || '')));
+      const x = hist.get(c.name) || { cpu: [], mem: [] };
+      r.cpuSpark.draw(run ? x.cpu.map(v => cpuShare(v, threads)) : [], 5);
+      r.memSpark.draw(run ? x.mem : [], 1 << 20);
+      if (body.children[i] !== r.tr) body.insertBefore(r.tr, body.children[i] || null);
+    });
+    for (const [name, r] of rows) if (!seen.has(name)) { r.tr.remove(); rows.delete(name); }
+    for (const name of hist.keys()) if (!seen.has(name)) hist.delete(name);
+  }
+
+  return {
+    el,
+    // seed fills the sparklines from /api/hosts/{id}/recent (at page load and
+    // after the stream was closed), one slot per second like live points.
+    seed(r) {
+      if (!r?.ts?.length) return;
+      for (const [name, v] of Object.entries(r.containers || {})) {
+        const x = series(name);
+        x.cpu = sparkSlots(r.ts, v.cpu); x.mem = sparkSlots(r.ts, v.mem);
+      }
+      lastTS = Math.max(lastTS, r.ts[r.ts.length - 1]);
+      prevTS = 0;
+    },
+    update(containers, ts, total, thr) {
+      list = containers || [];
+      memTotal = total || 0;
+      threads = thr || 0;
+      record(list, ts);
+      draw();
+    },
+  };
+}
+
+function pageDocker(only) {
+  const tiles = {};
+  const tile = (k, label) => {
+    tiles[k] = h('div', { class: 'v' });
+    return h('div', { class: 'tile' }, h('div', { class: 'k', text: label }), tiles[k]);
+  };
+  const summary = h('div', { class: 'summary' },
+    tile('hosts', t('호스트')), tile('run', t('실행 중')), tile('cpu', t('CPU (전체 코어 기준)')), tile('mem', t('메모리 합계')));
+  const empty = h('div', { class: 'empty', hidden: true },
+    h('b', { text: t('추가된 Docker가 없습니다') }), t('오른쪽 위 "Docker 추가"에서 Docker가 감지된 호스트를 골라 추가하세요.'));
+  const list = h('div');
+  const title = h('h1', { text: 'Docker' });
+  if (only) $app.append(h('div', { class: 'crumbs' }, h('a', { href: '/docker', 'data-link': true, text: t('← Docker 전체') })));
+  $app.append(h('div', { class: 'page-head' }, title, h('span', { class: 'spacer' }),
+    h('button', { class: 'btn primary', text: t('Docker 추가'), onclick: openDockerModal })), summary, empty, list);
+
+  const panels = new Map();
+  function panel(x) {
+    let p = panels.get(x.id);
+    if (p) return p;
+    const dot = h('span', { class: 'status' });
+    const name = h('a', { href: `/hosts/${x.id}`, 'data-link': true });
+    const count = h('span', { class: 'muted num' });
+    const use = h('span', { class: 'muted num' });
+    const err = h('div', { class: 'error' });
+    const table = containerTable(x.id);
+    const removeBtn = h('button', {
+      class: 'btn danger small', text: t('제거'),
+      async onclick() {
+        if (!confirm(t('"{name}"의 Docker 수집을 멈추고 목록에서 뺄까요?\n지금까지의 컨테이너 기록은 남습니다.', { name: name.textContent }))) return;
+        try { await api('PUT', `/api/hosts/${x.id}/docker`, { enabled: false }); }
+        catch (e) { alert(e.message); }
+      },
+    });
+    const el = h('div', { class: 'panel' },
+      h('div', { class: 'panel-head' }, dot, h('h2', { class: 'host' }, name), count, h('span', { class: 'spacer' }), use, removeBtn), err, table.el);
+    const seed = () => api('GET', `/api/hosts/${x.id}/recent`).then(r => table.seed(r)).catch(() => {});
+    p = { el, dot, name, count, use, err, table, seed };
+    panels.set(x.id, p);
+    seed();
+    return p;
+  }
+
+  function update(hosts) {
+    if (only) {
+      hosts = hosts.filter(x => x.id === only);
+      if (hosts[0]) { setText(title, `Docker · ${hosts[0].name}`); document.title = `${hosts[0].name} Docker · Monitoring`; }
+    }
+    showEl(empty, hosts.length === 0);
+    showEl(summary, hosts.length > 0);
+    let run = 0, total = 0, cpu = 0, mem = 0, cores = 0;
+    const seen = new Set();
+    hosts.forEach((x, i) => {
+      seen.add(x.id);
+      x.containers ||= [];
+      const p = panel(x);
+      const running = x.containers.filter(c => c.state === 'running');
+      // Partial containers count as running but their zeros are not added up.
+      const known = running.filter(c => !c.partial);
+      const hc = known.reduce((a, c) => a + c.cpu, 0), hm = known.reduce((a, c) => a + c.mem_used, 0);
+      run += running.length; total += x.containers.length; cpu += hc; mem += hm; cores += x.threads || 0;
+      p.dot.classList.toggle('on', x.online);
+      setText(p.name, x.name);
+      setText(p.count, x.online ? t('실행 {a} / 전체 {b}', { a: running.length, b: x.containers.length }) : t('오프라인'));
+      setText(p.use, x.online && running.length ? t('CPU {cpu} · 메모리 {mem}', { cpu: fmt.pct(cpuShare(hc, x.threads)), mem: fmt.bytes(hm) }) + (x.mem_total ? ` (${fmt.pct(memPct(hm, x.mem_total))})` : '') : '');
+      setText(p.err, tServer(x.docker_err) || '');
+      p.table.update(x.containers, x.ts, x.mem_total, x.threads);
+      if (list.children[i] !== p.el) list.insertBefore(p.el, list.children[i] || null);
+    });
+    for (const [id, p] of panels) if (!seen.has(id)) { p.el.remove(); panels.delete(id); }
+    setText(tiles.hosts, String(hosts.length));
+    setText(tiles.run, `${run} / ${total}`);
+    setText(tiles.cpu, fmt.pct(cpuShare(cpu, cores)));
+    setText(tiles.mem, fmt.bytes(mem));
+  }
+  const reseed = () => Promise.all([...panels.values()].map(p => p.seed()));
+  const close = openStream(null, { docker: update }, reseed);
+  teardown = () => { close(); document.title = 'Monitoring'; };
+}
+
+// openDockerModal lists agent hosts: ones with a Docker socket can be added.
+async function openDockerModal() {
+  let hosts;
+  try { hosts = await api('GET', '/api/hosts'); }
+  catch (e) { alert(e.message); return; }
+  const agents = hosts.filter(x => x.source !== 'synology');
+  const rank = x => x.docker_on ? 2 : x.docker ? 0 : 1;
+  agents.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const body = h('tbody');
+  const err = h('div', { class: 'error' });
+  function draw() {
+    body.replaceChildren(...agents.map(x => {
+      let action;
+      if (x.docker_on) action = h('span', { class: 'ok', text: t('추가됨') });
+      else if (x.docker) action = h('button', {
+        class: 'btn primary small', text: t('추가'),
+        async onclick() {
+          this.disabled = true;
+          try { await api('PUT', `/api/hosts/${x.id}/docker`, { enabled: true }); x.docker_on = true; draw(); }
+          catch (e) { err.textContent = e.message; this.disabled = false; }
+        },
+      });
+      else action = h('span', { class: 'faint', text: t('Docker 없음') });
+      return h('tr', {},
+        h('td', {}, h('span', { class: `status ${x.online ? 'on' : ''}` })),
+        h('td', { text: x.name }),
+        h('td', { class: 'muted', text: fmt.osLabel(x.os) }),
+        h('td', { class: 'r' }, action));
+    }));
+  }
+  draw();
+  showModal(
+    h('div', { class: 'modal' },
+      h('h1', { text: t('Docker 추가') }),
+      h('p', { class: 'muted', text: t('컨테이너를 볼 호스트를 고르세요. 에이전트가 Docker를 감지한 호스트만 추가할 수 있습니다. 추가하면 몇 초 안에 수집을 시작하고, 따로 설치하거나 포트를 열 필요는 없습니다.') }),
+      agents.length ? tbl(h('tbody'), body) : h('div', { class: 'empty' }, t('에이전트를 설치한 호스트가 없습니다. 먼저 "호스트 추가"로 연결하세요.')),
+      err,
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', text: t('닫기'), onclick: closeModal }))));
+}
+
+// chartGroup adds titled uPlot charts to parent.
+function chartGroup(parent, defs, cleanups) {
+  const grid = h('div', { class: 'charts' });
+  parent.append(grid);
+  const charts = {};
+  for (const d of defs) {
+    const box = h('div', { class: 'chart' });
+    const now = h('span', { class: 'now' });
+    const wrap = h('div', { class: 'chart-box' }, h('h3', {}, d.title, now), box);
+    grid.append(wrap);
+    charts[d.key] = { ...d, wrap, now, c: makeChart(box, d.series, d.yFmt, d.yRange) };
+    cleanups.push(() => charts[d.key].c.destroy());
+  }
+  return charts;
+}
+
+async function pageContainer(id, name) {
+  const gen = renderGen;
+  let detail;
+  try { detail = await api('GET', `/api/hosts/${id}`); }
+  catch (e) { if (!stale(gen)) $app.append(h('div', { class: 'empty', text: e.message })); return; }
+  if (stale(gen)) return;
+  const cleanups = [];
+  let range = 'live';
+  let memTotal = detail.static?.mem_total || 0;
+  const threads = detail.static?.cpu_threads || 0;
+  const find = d => (d.sample?.containers || []).find(c => c.name === name);
+
+  // ---- header
+  const dot = h('span', { class: 'status' });
+  const hostLink = h('a', { href: `/docker?host=${id}`, 'data-link': true, text: detail.name });
+  const rangeBtns = RANGES.map(([k, label]) => h('button', { type: 'button', text: label, onclick: () => setRange(k) }));
+  $app.append(h('div', { class: 'crumbs' },
+    h('a', { href: '/docker', 'data-link': true, text: '← Docker' }), h('span', { class: 'sep', text: '/' }), hostLink));
+  $app.append(h('div', { class: 'page-head' },
+    h('div', { class: 'title' }, dot, h('h1', { text: name }), h('span', { class: 'os-tag', text: t('컨테이너') })),
+    h('span', { class: 'spacer' }), h('div', { class: 'ranges' }, rangeBtns)));
+  document.title = `${name} · Monitoring`;
+
+  const facts = factList([['state', t('상태')], ['image', t('이미지')], ['id', 'ID'], ['host', t('호스트')], ['limit', t('메모리 제한')]]);
+  const missing = h('div', { class: 'empty', hidden: true }, t('이 호스트에서 지금 이 컨테이너를 찾을 수 없습니다. 기록은 기간을 골라서 볼 수 있습니다.'));
+  const stats = statTiles([['cpu', 'CPU'], ['mem', t('메모리')], ['net', t('네트워크 ↓/↑')], ['blk', t('디스크 읽기/쓰기')], ['pids', t('프로세스')]]);
+  $app.append(facts.el, missing, stats.el);
+
+  const intFmt = v => v == null ? '–' : String(Math.round(v));
+  const charts = chartGroup($app, [
+    { key: 'cpu', title: t('CPU (호스트 전체 {n}코어 기준)', { n: threads || '?' }), yFmt: pctAxis, yRange: 5, series: [{ label: 'CPU', fill: true }] },
+    { key: 'mem', title: t('메모리'), yFmt: fmt.bytes, yRange: 1 << 20, series: [{ label: t('사용'), fill: true }] },
+    { key: 'net', title: t('네트워크'), yFmt: fmt.rate, yRange: 10240, series: [{ label: t('수신'), fill: true }, { label: t('송신') }] },
+    { key: 'blk', title: t('디스크 I/O'), yFmt: fmt.rate, yRange: 10240, series: [{ label: t('읽기'), fill: true }, { label: t('쓰기') }] },
+    { key: 'pids', title: t('프로세스 수'), yFmt: intFmt, yRange: 4, series: [{ label: 'PID' }] },
+  ], cleanups);
+
+  // ---- live buffers
+  const live = { ts: [], cpu: [], mem: [], rx: [], tx: [], br: [], bw: [], pids: [] };
+  let lastTS = 0;
+  function pushLive(ts, c) {
+    if (ts <= lastTS) return;
+    lastTS = ts;
+    const t = ts / 1000;
+    // Not running, or a partial reading: a gap in the charts, not zeros.
+    const ok = c && c.state === 'running' && !c.partial;
+    liveGap(live, t);
+    live.ts.push(t);
+    live.cpu.push(ok ? cpuShare(c.cpu, threads) : null); live.mem.push(ok ? c.mem_used : null);
+    live.rx.push(ok ? c.net_rx : null); live.tx.push(ok ? c.net_tx : null);
+    live.br.push(ok ? c.blk_r : null); live.bw.push(ok ? c.blk_w : null);
+    live.pids.push(ok ? c.pids ?? null : null);
+    trimWindow(live, t);
+  }
+  // seedLive adds the server's recent window (only points newer than the
+  // buffer's last one), at page load and after the stream was closed.
+  async function seedLive() {
+    let r;
+    try { r = await api('GET', `/api/hosts/${id}/recent?container=${encodeURIComponent(name)}`); } catch (_) { return; } // charts start empty
+    const v = r?.containers?.[name];
+    if (!v || !r.ts) return;
+    r.ts.forEach((ts, i) => pushLive(ts, v.cpu[i] == null ? null : {
+      state: 'running', cpu: v.cpu[i], mem_used: v.mem?.[i], net_rx: v.net_rx?.[i], net_tx: v.net_tx?.[i],
+      blk_r: v.blk_r?.[i], blk_w: v.blk_w?.[i], pids: v.pids?.[i],
+    }));
+  }
+  await seedLive();
+  if (stale(gen)) { cleanups.forEach(fn => fn()); return; }
+
+  const HIST_KEYS = ['cpu', 'mem', 'net_rx', 'net_tx', 'blk_r', 'blk_w'];
+  let hist = null, histSeq = 0;
+  async function loadHistory() {
+    // A slow answer for a range the user has already left must not be drawn.
+    const want = range, seq = ++histSeq;
+    let data = null;
+    try { data = histGaps(await api('GET', `/api/hosts/${id}/history?range=${want}&container=${encodeURIComponent(name)}`), HIST_KEYS); }
+    catch (_) { data = null; }
+    if (stale(gen) || seq !== histSeq || range !== want) return;
+    hist = data;
+    refreshCharts();
+  }
+  function refreshCharts() {
+    const set = (k, data) => charts[k].c.u.setData(data);
+    if (range === 'live') {
+      set('cpu', [live.ts, live.cpu]); set('mem', [live.ts, live.mem]);
+      set('net', [live.ts, live.rx, live.tx]); set('blk', [live.ts, live.br, live.bw]);
+      set('pids', [live.ts, live.pids]);
+    } else {
+      // Nothing yet (loading) or a failed load: empty charts, never another range's data.
+      const c = k => hist?.[k] || [];
+      set('cpu', [c('ts'), c('cpu').map(v => cpuShare(v, threads))]); set('mem', [c('ts'), c('mem')]);
+      set('net', [c('ts'), c('net_rx'), c('net_tx')]); set('blk', [c('ts'), c('blk_r'), c('blk_w')]);
+    }
+    showEl(charts.pids.wrap, range === 'live'); // not kept in history
+  }
+  function setRange(k) {
+    range = k;
+    rangeBtns.forEach((b, i) => press(b, RANGES[i][0] === k));
+    if (k !== 'live') { hist = null; loadHistory(); }
+    refreshCharts();
+  }
+
+  function render(d) {
+    if (d.static?.mem_total) memTotal = d.static.mem_total;
+    setText(hostLink, d.name);
+    const c = d.online ? find(d) : null;
+    const run = c?.state === 'running';
+    const known = run && !c.partial; // partial: numbers unknown this second
+    dot.classList.toggle('on', run);
+    showEl(missing, !c && d.online);
+    facts.set('state', c ? c.state : d.online ? t('없음') : t('호스트 오프라인 · {ago}', { ago: fmt.ago(d.last_seen) }));
+    facts.set('image', c?.image);
+    facts.set('id', c?.id);
+    facts.set('host', d.name);
+    facts.set('limit', c?.mem_limit && c.mem_limit < memTotal ? fmt.bytes(c.mem_limit) : c ? t('없음 (호스트 전체)') : '');
+
+    const sv = stats.set;
+    const limit = c?.mem_limit && c.mem_limit < memTotal ? c.mem_limit : memTotal;
+    sv('cpu', known ? fmt.pct(cpuShare(c.cpu, threads)) : '–', known && threads ? t('{n}코어 중 {u}코어 사용', { n: threads, u: (c.cpu / 100).toFixed(2) }) : '');
+    sv('mem', known ? fmt.bytes(c.mem_used) : '–', known && limit ? `${fmt.pct(memPct(c.mem_used, limit))} / ${fmt.bytes(limit)}` : '');
+    sv('net', known ? `↓ ${fmt.rate(c.net_rx)}` : '–', known ? `↑ ${fmt.rate(c.net_tx)}` : '');
+    sv('blk', known ? `R ${fmt.rate(c.blk_r)}` : '–', known ? `W ${fmt.rate(c.blk_w)}` : '');
+    sv('pids', known && c.pids ? String(c.pids) : '–');
+    const now = { cpu: known && fmt.pct(cpuShare(c.cpu, threads)), mem: known && fmt.bytes(c.mem_used),
+      net: known && `↓${fmt.rate(c.net_rx)} ↑${fmt.rate(c.net_tx)}`, blk: known && `R ${fmt.rate(c.blk_r)} W ${fmt.rate(c.blk_w)}`,
+      pids: known && c.pids ? String(c.pids) : '' };
+    for (const [k, ch] of Object.entries(charts)) setText(ch.now, range === 'live' && now[k] ? now[k] : '');
+
+    // Keeps filling while a history range is shown (no jump back on Live).
+    if (d.sample) { pushLive(d.sample.ts, c); if (range === 'live') refreshCharts(); }
+  }
+
+  render(detail);
+  setRange('live');
+  const close = openStream(id, { host: render, gone: () => go('/docker') },
+    async () => { await seedLive(); if (range === 'live') refreshCharts(); });
+  teardown = () => { close(); cleanups.forEach(fn => fn()); document.title = 'Monitoring'; };
+}
+
+// ----------------------------------------------------------------- alerts --
+
+function renderAlertList(box, msgs) {
+  msgs = (msgs || []).map(tServer);
+  showEl(box, msgs.length > 0);
+  const key = msgs.join('\n');
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.replaceChildren(...msgs.map(m => h('div', { text: m })));
+}
+
+const DELETED_HOST = '(삭제된 호스트)'; // the server's name for a host that no longer exists
+const ALERT_KIND = { cpu: 'CPU', mem: t('메모리'), temp: t('온도'), disk: t('디스크'), smart: t('디스크 상태'), offline: t('오프라인'), container: t('컨테이너') };
+const dateTime = ts => legendTime(ts);
+
+function pageAlerts() {
+  const openBody = h('tbody'), recentBody = h('tbody');
+  const openEmpty = h('p', { class: 'ok', text: t('✓ 현재 발생 중인 알림이 없습니다.') });
+  const recentEmpty = h('p', { class: 'muted', text: t('아직 기록이 없습니다.') });
+  // Open alerts' "elapsed" cells, refreshed on every stream tick.
+  let elapsed = [];
+  const since = a => fmt.dur(Date.now() / 1000 - a.started_at);
+  const row = (a, open) => {
+    const el = open ? h('td', { class: 'num', text: since(a) }) : null;
+    if (el) elapsed.push([el, a]);
+    // A deleted host has no page to link to.
+    const gone = !a.host || a.host === DELETED_HOST;
+    return h('tr', {},
+      h('td', {}, gone ? tServer(a.host || DELETED_HOST) : h('a', { href: `/hosts/${a.host_id}`, 'data-link': true, text: a.host })),
+      h('td', {}, h('span', { class: `kind ${a.kind}`, text: ALERT_KIND[a.kind] || a.kind })),
+      h('td', { text: tServer(a.message) }),
+      h('td', { class: 'num', text: dateTime(a.started_at) }),
+      el || h('td', { class: 'num', text: a.ended_at ? `${fmt.dur(a.ended_at - a.started_at)}` : t('진행 중') }));
+  };
+  const head = (...cols) => h('thead', {}, h('tr', {}, cols.map(c => h('th', { text: c }))));
+
+  const openTable = tbl(head(t('호스트'), t('종류'), t('내용'), t('시작'), t('경과')), openBody);
+  const recentTable = tbl(head(t('호스트'), t('종류'), t('내용'), t('시작'), t('지속')), recentBody);
+  async function load() {
+    try {
+      const d = await api('GET', '/api/alerts');
+      openEmpty.hidden = d.open.length > 0;
+      openTable.hidden = d.open.length === 0;
+      recentEmpty.hidden = d.recent.length > 0;
+      recentTable.hidden = d.recent.length === 0;
+      elapsed = [];
+      openBody.replaceChildren(...d.open.map(a => row(a, true)));
+      recentBody.replaceChildren(...d.recent.map(a => row(a, false)));
+    } catch (_) { /* keep last view */ }
+  }
+
+  // ---- rules form
+  // required: an empty field would be sent as 0, which silently turns that rule off.
+  const num = (min, max) => h('input', { type: 'number', min, max, step: 1, required: true });
+  const f = { cpu: num(0, 100), mem: num(0, 100), disk: num(0, 100), temp: num(0, 150), for_sec: num(0, 86400), offline_sec: num(0, 86400) };
+  const ctr = h('input', { type: 'checkbox' });
+  const hook = h('input', { type: 'url', placeholder: t('https://discord.com/api/webhooks/… (비우면 대시보드에만 표시)'), class: 'wide' });
+  const msg = h('span', { class: 'muted' });
+  const fill = r => {
+    f.cpu.value = r.cpu; f.mem.value = r.mem; f.disk.value = r.disk; f.temp.value = r.temp;
+    f.for_sec.value = r.for_sec; f.offline_sec.value = r.offline_sec;
+    ctr.checked = r.container; hook.value = r.webhook || '';
+  };
+  const collect = () => ({
+    cpu: +f.cpu.value, mem: +f.mem.value, disk: +f.disk.value, temp: +f.temp.value,
+    for_sec: +f.for_sec.value, offline_sec: +f.offline_sec.value,
+    container: ctr.checked, webhook: hook.value.trim(),
+  });
+  const say = (text, bad) => { msg.className = bad ? 'error' : 'muted'; msg.textContent = text; };
+  const field = (label, input) => h('div', {}, h('label', { text: label }), input);
+
+  $app.append(
+    h('div', { class: 'page-head' }, h('h1', { text: t('알림') })),
+    h('div', { class: 'panel' }, h('h2', { text: t('발생 중') }), openEmpty, openTable),
+    h('form', {
+      class: 'panel',
+      async onsubmit(e) {
+        e.preventDefault();
+        try { fill(await api('PUT', '/api/alert-rules', collect())); say(t('저장했습니다.')); }
+        catch (ex) { say(ex.message, true); }
+      },
+    },
+      h('h2', { text: t('규칙') }),
+      h('p', { class: 'hint', text: t('0을 넣으면 그 항목은 끕니다. CPU·메모리·온도는 지속 시간 동안 계속 넘을 때만 알립니다. 잠깐 한 번 기준 아래로 내려간 것으로는 시간을 다시 재지 않습니다.') }),
+      h('div', { class: 'rules' },
+        field(t('CPU 사용률 (%)'), f.cpu), field(t('메모리 사용률 (%)'), f.mem), field(t('디스크 사용률 (%)'), f.disk),
+        field(t('CPU 온도 (°C)'), f.temp), field(t('지속 시간 (초)'), f.for_sec), field(t('오프라인 판정 (초)'), f.offline_sec)),
+      h('label', { class: 'check' }, ctr, t('실행 중이던 컨테이너가 멈추면 알림')),
+      h('label', { text: t('웹훅 (Discord, Slack, 또는 JSON을 받는 주소)') }), hook,
+      h('div', { class: 'row-actions' },
+        h('button', { class: 'btn primary', type: 'submit', text: t('저장') }),
+        h('button', {
+          class: 'btn', type: 'button', text: t('웹훅 테스트'),
+          async onclick() {
+            say(t('보내는 중…'));
+            try { await api('POST', '/api/alert-rules/test', { webhook: hook.value.trim() }); say(t('테스트 메시지를 보냈습니다.')); }
+            catch (ex) { say(ex.message, true); }
+          },
+        }),
+        msg)),
+    h('div', { class: 'panel' }, h('h2', { text: t('최근 기록') }), recentEmpty, recentTable),
+  );
+  api('GET', '/api/alert-rules').then(fill).catch(e => say(e.message, true));
+  load();
+  let lastKey = '';
+  teardown = openStream(null, {
+    overview(hosts) {
+      const key = hosts.map(x => (x.alerts || []).join('|')).join('#');
+      if (key !== lastKey) { lastKey = key; load(); }
+      for (const [el, a] of elapsed) setText(el, since(a));
+    },
+  }, load);
+}
+
+// --------------------------------------------------------------- settings --
+
+function pageSettings() {
+  const pw = (ac, ph) => h('input', { type: 'password', autocomplete: ac, placeholder: ph, required: true });
+  const cur = pw('current-password', t('지금 쓰는 비밀번호'));
+  const nw = pw('new-password', t('10자 이상'));
+  const nw2 = pw('new-password', t('한 번 더 입력'));
+  const hint = h('div', { class: 'field-hint' });
+  const msg = h('div', { class: 'form-msg' });
+  const btn = h('button', { class: 'btn primary', type: 'submit', text: t('비밀번호 변경'), disabled: true });
+  const say = (text, ok) => { msg.className = `form-msg ${ok ? 'ok' : 'crit'}`; msg.textContent = text; };
+
+  // Live checks so the button only works once the input makes sense.
+  function check() {
+    const problems = [];
+    if (nw.value && [...nw.value].length < 10) problems.push(t('새 비밀번호는 10자 이상이어야 합니다'));
+    else if (nw.value && nw.value === cur.value) problems.push(t('지금 비밀번호와 같습니다'));
+    if (nw2.value && nw.value !== nw2.value) problems.push(t('확인 입력이 다릅니다'));
+    hint.textContent = problems.join(' · ');
+    hint.classList.toggle('crit', problems.length > 0);
+    btn.disabled = !cur.value || !nw.value || !nw2.value || problems.length > 0;
+  }
+  for (const el of [cur, nw, nw2]) el.addEventListener('input', () => { msg.textContent = ''; check(); });
+
+  const form = h('form', {
+    class: 'panel settings-form',
+    async onsubmit(e) {
+      e.preventDefault();
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = t('변경 중…');
+      try {
+        await api('POST', '/api/auth/password', { current: cur.value, new: nw.value });
+        cur.value = nw.value = nw2.value = '';
+        hint.textContent = '';
+        say(t('✓ 변경했습니다. 다른 기기의 로그인은 모두 종료됐습니다.'), true);
+      } catch (ex) { say(ex.message, false); }
+      finally { btn.textContent = t('비밀번호 변경'); check(); }
+    },
+  },
+    h('h2', { text: t('비밀번호 변경') }),
+    h('div', { class: 'field' }, h('label', { text: t('현재 비밀번호') }), cur),
+    h('div', { class: 'field' }, h('label', { text: t('새 비밀번호') }), nw),
+    h('div', { class: 'field' }, h('label', { text: t('새 비밀번호 확인') }), nw2),
+    hint,
+    h('div', { class: 'row-actions' }, btn),
+    msg);
+
+  $app.append(
+    h('div', { class: 'page-head' }, h('h1', { text: t('설정') })),
+    h('div', { class: 'settings' },
+      h('div', { class: 'stack' }, h('div', { class: 'panel' },
+        h('h2', { text: t('계정') }),
+        h('div', { class: 'account' },
+          h('div', { class: 'avatar', text: (me || '?').slice(0, 1).toUpperCase() }),
+          h('div', {}, h('div', { class: 'who', text: me }), h('div', { class: 'muted', text: t('관리자') }))),
+        h('button', {
+          class: 'btn', text: t('로그아웃'),
+          async onclick() {
+            try { await api('POST', '/api/auth/logout'); } catch (_) { /* session ends anyway */ }
+            go('/login');
+          },
+        })),
+        displayPanel()),
+      form,
+      agentTLSPanel()));
+}
+
+// displayPanel: language and theme, kept in this browser only.
+function displayPanel() {
+  return h('div', { class: 'panel display-panel' },
+    h('h2', { text: t('화면') }),
+    h('div', { class: 'field' }, h('label', { text: t('언어') }),
+      segmented(LANGS, () => LANG, setLang)),
+    h('div', { class: 'field' }, h('label', { text: t('테마') }),
+      segmented(THEMES.map(k => [k, THEME_LABEL[k]]), () => themePref, k => { setTheme(k); syncPrefs(); })),
+    h('p', { class: 'hint', text: t('이 브라우저에만 저장됩니다.') }));
+}
+
+// agentTLSPanel: the agent port, its certificate pin, and changing it.
+function agentTLSPanel() {
+  const gen = renderGen;
+  const box = h('div', { class: 'panel agent-tls' }, h('h2', { text: t('에이전트 통신') }),
+    h('p', { class: 'muted', text: t('불러오는 중…') }));
+  let timer = null;
+  const row = (k, ...v) => h('div', { class: 'kv' }, h('div', { class: 'k', text: k }), h('div', { class: 'v' }, ...v));
+
+  async function load() {
+    clearTimeout(timer);
+    if (stale(gen)) return;
+    let d;
+    try { d = await api('GET', '/api/agent-tls'); }
+    catch (e) { if (!stale(gen)) box.replaceChildren(h('h2', { text: t('에이전트 통신') }), h('div', { class: 'error', text: e.message })); return; }
+    if (stale(gen)) return;
+    const act = async (method, path, ask) => {
+      if (ask && !confirm(ask)) return;
+      try { await api(method, path); } catch (e) { alert(e.message); }
+      load();
+    };
+    // commit switches certificates. The server refuses (409) while agents
+    // lack the new pin and names them; switching anyway needs force, which
+    // is sent only after the user has agreed to cut those agents off.
+    const commit = async (ask, force) => {
+      if (ask && !confirm(ask)) return;
+      try {
+        const res = await fetch('/api/agent-tls/commit', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401) { go('/login'); return; }
+        if (res.status === 409 && !force && data.error && data.error !== '준비한 새 인증서가 없습니다') {
+          if (confirm(t('{e}\n\n그래도 전환할까요? 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다.', { e: tServer(data.error) }))) return commit(null, true);
+        } else if (!res.ok) throw new Error(tServer(data.error) || t('요청 실패 ({n})', { n: res.status }));
+      } catch (e) { alert(e.message); }
+      load();
+    };
+    const kids = [
+      h('h2', { text: t('에이전트 통신') }),
+      h('p', { class: 'muted', text: t('에이전트는 대시보드와 다른 수집 포트로, 이 서버가 만든 인증서로 암호화해 접속합니다. 에이전트는 설치할 때 받은 인증서 지문만 믿고, 요청마다 호스트 비밀키로 서명합니다(키 자체는 보내지 않음).') }),
+      row(t('수집 주소'), h('span', { class: 'mono', text: d.url })),
+      row(t('인증서 지문'), h('span', { class: 'mono wrap', text: d.pin })),
+      row(t('인증서 만료'), document.createTextNode(new Date(d.not_after * 1000).toLocaleDateString(LOCALE))),
+      row(t('접속 허용 대역'), document.createTextNode(d.allow.length ? d.allow.join(', ') : t('제한 없음 (.env의 MON_AGENT_ALLOW로 제한)'))),
+      h('h3', { text: t('인증서 교체') }),
+    ];
+    if (!d.next_pin) {
+      kids.push(
+        h('p', { class: 'faint', text: t('인증서 키가 유출됐다고 의심될 때 씁니다. 새 인증서를 준비하면 에이전트들이 다음 전송 때 새 지문을 받아 둡니다. 모두 받은 뒤 전환하면 재설치 없이 바뀝니다. 다만 유출된 키로 지금 통신을 가로채고 있는 쪽까지 막지는 못합니다. 그런 정황이 있으면 전환한 뒤 호스트를 삭제하고 에이전트를 다시 등록하세요.') }),
+        h('div', { class: 'row-actions' }, h('button', { class: 'btn', text: t('새 인증서 준비'), onclick: () => act('POST', '/api/agent-tls/next') })));
+    } else {
+      const ready = d.hosts.filter(x => x.ready);
+      const waiting = d.hosts.filter(x => !x.ready);
+      kids.push(
+        row(t('새 지문'), h('span', { class: 'mono wrap', text: d.next_pin })),
+        row(t('준비된 호스트'), document.createTextNode(`${ready.length} / ${d.hosts.length}`)),
+        waiting.length ? h('div', { class: 'field-hint crit' }, t('아직 못 받은 호스트: '),
+          ...waiting.flatMap((x, i) => [i ? ', ' : '', h('a', { href: `/hosts/${x.id}`, 'data-link': true, text: x.name + (x.online ? '' : t(' (꺼짐)')) })])) : null,
+        h('div', { class: 'row-actions' },
+          h('button', { class: 'btn', text: t('취소'), onclick: () => act('DELETE', '/api/agent-tls/next', t('준비한 새 인증서를 버릴까요?')) }),
+          h('button', {
+            class: waiting.length ? 'btn danger' : 'btn primary', text: t('전환'),
+            onclick: () => commit(waiting.length
+              ? t('{n}개 호스트가 새 지문을 아직 받지 못했습니다.\n지금 전환하면 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다. 전환할까요?', { n: waiting.length })
+              : t('새 인증서로 전환할까요? 이후 새로 설치하는 에이전트는 새 지문을 씁니다.'), waiting.length > 0),
+          })));
+      timer = setTimeout(load, 5000);
+    }
+    box.replaceChildren(...kids.filter(Boolean));
+  }
+  load();
+  return box;
+}
+
+render();

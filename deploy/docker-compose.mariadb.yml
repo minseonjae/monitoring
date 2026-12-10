@@ -1,0 +1,66 @@
+# Dashboard server with its own MariaDB container (one machine, nothing shared).
+# Data lives in the "monitoring-mariadb" volume.
+#
+#   ./install.sh mariadb         # first install / upgrade (from the release bundle)
+#   docker compose up -d         # afterwards (.env selects this file)
+
+# Fixed project name: volumes stay the same when a newer bundle is
+# unpacked into a different folder.
+name: monitoring
+
+services:
+  mariadb:
+    image: mariadb:11.4
+    container_name: monitoring-mariadb
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?MARIADB_ROOT_PASSWORD를 .env에 설정하세요}
+      MARIADB_DATABASE: monitoring
+      MARIADB_USER: monitoring
+      MARIADB_PASSWORD: ${MON_DB_PASSWORD:?MON_DB_PASSWORD를 .env에 설정하세요}
+      MARIADB_AUTO_UPGRADE: "1"
+      TZ: ${TZ:-Asia/Seoul}
+    command: ["--innodb-buffer-pool-size=256M", "--skip-name-resolve"]
+    # The entrypoint drops to the mysql user itself (gosu needs no setuid bit).
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - monitoring-mariadb:/var/lib/mysql
+    # Not published: only the dashboard container talks to it.
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 30
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  monitoring:
+    image: monitoring-server:${MON_VERSION:?MON_VERSION을 .env에 설정하세요}
+    container_name: monitoring-server
+    restart: unless-stopped
+    stop_grace_period: 30s # time to flush the last buckets to the DB
+    depends_on:
+      mariadb: { condition: service_healthy }
+    ports:
+      - "${MON_PORT:-8080}:8080"             # dashboard (browsers)
+      - "${MON_AGENT_PORT:-8090}:8090"       # agents (HTTPS, pinned certificate)
+    environment:
+      MON_DB_DSN: "monitoring:${MON_DB_PASSWORD}@tcp(mariadb:3306)/monitoring"
+      MON_PUBLIC_URL: ${MON_PUBLIC_URL:?MON_PUBLIC_URL을 .env에 설정하세요}
+      MON_TRUST_PROXY: ${MON_TRUST_PROXY:-false}
+      MON_AGENT_PORT: ${MON_AGENT_PORT:-8090}
+      MON_AGENT_ALLOW: ${MON_AGENT_ALLOW:-}
+      MON_AGENT_URL: ${MON_AGENT_URL:-}
+      MON_SECRET_KEY: ${MON_SECRET_KEY:?MON_SECRET_KEY를 .env에 설정하세요}
+      TZ: ${TZ:-Asia/Seoul}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 256 # Go needs a few dozen threads; this only stops a runaway
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  monitoring-mariadb:

@@ -1,0 +1,9 @@
+dist
+docs
+deploy
+*.md
+.git
+release.sh
+build.sh
+.DS_Store
+**/.DS_Store

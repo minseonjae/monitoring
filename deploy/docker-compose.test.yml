@@ -1,0 +1,92 @@
+# Throwaway test stack: MariaDB + dashboard. Not for production.
+#
+#   docker compose -f deploy/docker-compose.test.yml up -d --build
+#   open http://localhost:8080
+#   docker compose -f deploy/docker-compose.test.yml --profile load down -v
+#
+# Workload containers (profile "load") give per-container metrics something
+# to show. They are opt-in and stop by themselves after 10 minutes:
+#
+#   docker compose -f deploy/docker-compose.test.yml --profile load up -d
+#   docker compose -f deploy/docker-compose.test.yml --profile load rm -sf \
+#       web cache cpu-burner traffic disk-writer stopped        # stop them early
+#
+# Bounds per run: cpu-burner half a core, traffic 5 requests/s, disk-writer
+# 4 MB every 10 s (at most 240 MB). No logs are kept for them.
+
+x-load: &load
+  profiles: [load]
+  restart: "no"
+  stop_grace_period: 1s
+  logging: { driver: none }
+  # A real PID 1: `timeout` ends a workload with SIGTERM, which a plain
+  # `sh -c` loop running as PID 1 would ignore.
+  init: true
+
+x-logs: &logs
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "2" }
+
+services:
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: test-root-pw
+      MARIADB_DATABASE: monitoring
+      MARIADB_USER: monitoring
+      MARIADB_PASSWORD: test-pw-123456
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      retries: 30
+    <<: *logs
+
+  monitoring:
+    build: ..
+    image: monitoring-server:test
+    depends_on:
+      mariadb: { condition: service_healthy }
+    ports: ["8080:8080", "8090:8090"]
+    environment:
+      MON_DB_DSN: "monitoring:test-pw-123456@tcp(mariadb:3306)/monitoring"
+      MON_PUBLIC_URL: "http://localhost:8080"
+      MON_SECRET_KEY: "test-only-secret-key-0123456789"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    <<: *logs
+
+  # --- workloads (opt-in: --profile load) -----------------------------------
+  # `timeout 600` ends each workload after 10 minutes (web and cache keep
+  # their image's entrypoint inside it); restart "no" keeps it stopped.
+  # Compose interpolates "$", so shell variables are written "$$".
+  web:
+    <<: *load
+    image: nginx:alpine
+    entrypoint: ["timeout", "600", "/docker-entrypoint.sh"]
+    command: ["nginx", "-g", "daemon off;"]
+  cache:
+    <<: *load
+    image: redis:alpine
+    entrypoint: ["timeout", "600", "docker-entrypoint.sh"]
+    command: ["redis-server"]
+  cpu-burner: # ~50% of one core
+    <<: *load
+    image: alpine
+    command: ["timeout", "600", "sh", "-c", "while :; do :; done"]
+    cpus: 0.5
+  traffic: # 5 requests/s to web -> network rx/tx on both containers
+    <<: *load
+    image: alpine
+    command: ["timeout", "600", "sh", "-c", "while :; do wget -q -O /dev/null http://web/; sleep 0.2; done"]
+    depends_on: [web]
+  disk-writer: # 4 MB every 10 s -> block I/O; 60 rounds at most (240 MB)
+    <<: *load
+    image: alpine
+    command: ["timeout", "600", "sh", "-c", "i=0; while [ $$i -lt 60 ]; do dd if=/dev/zero of=/tmp/f bs=1M count=4 oflag=direct 2>/dev/null; rm -f /tmp/f; i=$$((i+1)); sleep 10; done"]
+  stopped:
+    <<: *load
+    image: alpine
+    command: ["true"]

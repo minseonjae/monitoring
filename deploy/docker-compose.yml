@@ -1,0 +1,44 @@
+# Dashboard server using an existing (shared) MariaDB.
+# Run mariadb-init.sql there once to create the database and account.
+#
+#   ./install.sh external        # first install / upgrade (from the release bundle)
+#   docker compose up -d         # afterwards (.env selects this file)
+
+# Fixed project name: volumes stay the same when a newer bundle is
+# unpacked into a different folder.
+name: monitoring
+
+services:
+  monitoring:
+    image: monitoring-server:${MON_VERSION:?MON_VERSION을 .env에 설정하세요}
+    container_name: monitoring-server
+    restart: unless-stopped
+    stop_grace_period: 30s # time to flush the last buckets to the DB
+    ports:
+      - "${MON_PORT:-8080}:8080"             # dashboard (browsers)
+      - "${MON_AGENT_PORT:-8090}:8090"       # agents (HTTPS, pinned certificate)
+    environment:
+      MON_DB_DSN: "monitoring:${MON_DB_PASSWORD:?MON_DB_PASSWORD를 .env에 설정하세요}@tcp(${MON_DB_HOST:?MON_DB_HOST를 .env에 설정하세요}:${MON_DB_PORT:-3306})/monitoring"
+      # TLS to the DB server: true (verify), skip-verify, preferred or false. Empty = off.
+      MON_DB_TLS: ${MON_DB_TLS:-}
+      # MON_DB_CA in .env is a CA file on this machine; the server reads the
+      # copy mounted below (unset: nothing is mounted there that it reads).
+      MON_DB_CA: ${MON_DB_CA:+/etc/monitoring/db-ca.pem}
+      MON_PUBLIC_URL: ${MON_PUBLIC_URL:?MON_PUBLIC_URL을 .env에 설정하세요}
+      MON_TRUST_PROXY: ${MON_TRUST_PROXY:-false}
+      MON_AGENT_PORT: ${MON_AGENT_PORT:-8090}
+      MON_AGENT_ALLOW: ${MON_AGENT_ALLOW:-}
+      MON_AGENT_URL: ${MON_AGENT_URL:-}
+      MON_SECRET_KEY: ${MON_SECRET_KEY:?MON_SECRET_KEY를 .env에 설정하세요}
+      TZ: ${TZ:-Asia/Seoul}
+    volumes:
+      - ${MON_DB_CA:-/dev/null}:/etc/monitoring/db-ca.pem:ro
+    # The server keeps no files; everything lives in MariaDB.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 256 # Go needs a few dozen threads; this only stops a runaway
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

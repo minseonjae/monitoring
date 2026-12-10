@@ -1,0 +1,16 @@
+# Build output (release bundles are hundreds of MB)
+dist/
+
+# Secrets and data from running or testing a deployment
+.env
+deploy/.env
+backups/
+restore/
+restore.db
+
+# OS files and local working notes
+.DS_Store
+CLAUDE.md
+AGENTS.md
+HANDOFF.md
+.claude/
