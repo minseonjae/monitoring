@@ -1,4 +1,4 @@
--- Monitoring v2 schema (MariaDB 10.6+ / MySQL 8+).
+-- Monitoring schema (MariaDB 10.6+ / MySQL 8+).
 -- Statements are separated by a "next" marker comment line (see db.go).
 -- Timestamps are unix seconds (BIGINT/INT UNSIGNED): no time zone ambiguity.
 

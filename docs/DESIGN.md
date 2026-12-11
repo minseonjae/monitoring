@@ -1,4 +1,4 @@
-# Monitoring v2 설계
+# Monitoring 설계
 
 기존 Python 버전을 대체하는 전면 재작성입니다.
 기존 코드와 데이터 형식은 따르지 않습니다.

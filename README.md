@@ -1,4 +1,4 @@
-# Monitoring v2
+# Monitoring
 
 물리 서버·Docker 컨테이너 실시간 모니터링. 에이전트와 서버 모두 Go, DB는 MariaDB(공용 서버나 같은 머신의 컨테이너) 또는 SQLite 파일.
 설계는 [docs/DESIGN.md](docs/DESIGN.md).
