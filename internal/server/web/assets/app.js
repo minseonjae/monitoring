@@ -37,7 +37,7 @@ const press = (b, on) => { b.classList.toggle('active', on); b.setAttribute('ari
 
 // syncRows updates a tbody in place. Each row is [key, ...cells], a cell is
 // a string or [text, class, title]. Rows are kept by key and only changed
-// text is rewritten, so the 1 s updates neither rebuild the table nor clear
+// text is rewritten, so the live updates neither rebuild the table nor clear
 // a text selection (an IP or mount being copied).
 const tableRows = new WeakMap();
 function syncRows(tbody, rows) {
@@ -801,7 +801,7 @@ async function openNASModal(hostId) {
     },
   },
     h('h1', { text: hostId ? t('NAS 연결 수정') : t('Synology NAS 추가') }),
-    h('p', { class: 'muted', text: t('NAS에는 아무것도 설치하지 않습니다. 서버가 DSM API로 5초마다(보는 중에는 1초마다) 상태를 읽습니다.') }),
+    h('p', { class: 'muted', text: t('NAS에는 아무것도 설치하지 않습니다. 서버가 DSM API로 10초마다(보는 중에는 1초마다) 상태를 읽습니다.') }),
     h('label', { text: t('DSM 주소') }), url, httpWarn,
     h('label', { text: t('DSM 계정 (administrators 그룹, 2단계 인증 끔 — 모니터링 전용 계정 권장)') }), user,
     h('label', { text: hostId ? t('비밀번호 (다시 입력)') : t('비밀번호') }), pass,
@@ -846,12 +846,12 @@ function histGaps(d, keys) {
 
 // liveGap does the same for a live buffer before a point at t (seconds) is
 // added: a hole longer than three intervals is an outage. The limit is at
-// least 6 s, so the switch between 1 s and 5 s sampling is not one, and at
-// most 15 s (agents never sample slower than every 5 s).
+// least 6 s, so the switch between 1 s and 10 s sampling is not one, and at
+// most 30 s (agents never sample slower than every 10 s).
 function liveGap(buf, t) {
   const n = buf.ts.length;
   if (!n) return;
-  const last = buf.ts[n - 1], step = n > 1 ? Math.min(last - buf.ts[n - 2], 5) : 0;
+  const last = buf.ts[n - 1], step = n > 1 ? Math.min(last - buf.ts[n - 2], 10) : 0;
   if (t - last <= Math.max(3 * step, 6)) return;
   for (const k of Object.keys(buf)) buf[k].push(k === 'ts' ? (last + t) / 2 : null);
 }
@@ -1291,12 +1291,12 @@ function trimWindow(buf, now) {
   if (cut) for (const k of Object.keys(buf)) buf[k].splice(0, cut);
 }
 
-const SPARK_POINTS = 120; // two minutes at 1 s
+const SPARK_POINTS = 120; // one-second slots: two minutes
 
 // sparkSlots turns recent points (ts in ms) into SPARK_POINTS one-second
 // slots ending at the newest point. A sample covers the time since the one
-// before it, so a 5 s sample (nobody was watching) fills its five slots and
-// two minutes stay two minutes wide. After a hole longer than that a sample
+// before it, so a 10 s sample (nobody was watching) fills its ten slots,
+// and two minutes stay two minutes wide. After a hole longer than that a sample
 // covers only its own second, and the hole stays empty (null).
 function sparkSlots(ts, vals) {
   const out = [];
@@ -1308,7 +1308,7 @@ function sparkSlots(ts, vals) {
     while (k < ts.length && ts[k] < slot - 500) k++;
     if (k >= ts.length) { out.push(null); continue; }
     const step = k ? ts[k] - ts[k - 1] : 0;
-    const covers = step > 0 && step <= 5500 ? step : 1000;
+    const covers = step > 0 && step <= 10500 ? step : 1000;
     out.push(ts[k] - slot <= covers - 500 ? vals[k] ?? null : null);
   }
   return out;
@@ -1380,7 +1380,7 @@ function containerTable(hostId) {
     ['name', t('이름')], ['image', t('이미지')], ['state', t('상태')], ['cpu', 'CPU', true], ['cpu_t', '', true, true],
     ['mem_used', t('메모리'), true], ['mem_t', '', true, true], ['net', t('네트워크 ↓/↑'), true], ['blk', t('디스크 R/W'), true], ['pids', 'PID', true]];
   // Default: PID count ascending (then name). The order is computed only when
-  // the sort column or the set of containers changes, never on the 1 s
+  // the sort column or the set of containers changes, never on the live
   // updates, so rows stay where they are.
   let sortKey = 'pids', sortAsc = true, list = [], memTotal = 0, lastTS = 0, prevTS = 0, threads = 0;
   let order = [], orderKey = '';
@@ -1403,9 +1403,9 @@ function containerTable(hostId) {
   function record(containers, ts) {
     if (!ts || ts <= lastTS) return;
     // The stream was closed or the host silent: leave a gap, not a joined
-    // line. Like liveGap: more than three steps (step capped at 5 s, so the
-    // limit is 6 to 15 s), so 5 s and 10 s cadences (DB busy) are no outage.
-    const step = prevTS ? Math.min(lastTS - prevTS, 5000) : 0;
+    // line. Like liveGap: more than three steps (step capped at 10 s, so the
+    // limit is 6 to 30 s), so 10 s cadences (idle, DB busy) are no outage.
+    const step = prevTS ? Math.min(lastTS - prevTS, 10000) : 0;
     const gap = lastTS && ts - lastTS > Math.max(3 * step, 6000);
     prevTS = lastTS;
     lastTS = ts;

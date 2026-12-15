@@ -49,11 +49,11 @@ func testAggregateAndRollup(t *testing.T, cfg Config) {
 	stop()
 	<-done
 
-	var n5, n1m int
-	db.QueryRow("SELECT COUNT(*) FROM host_5s WHERE host_id=?", host).Scan(&n5)
+	var n10, n1m int
+	db.QueryRow("SELECT COUNT(*) FROM host_10s WHERE host_id=?", host).Scan(&n10)
 	db.QueryRow("SELECT COUNT(*) FROM host_1m WHERE host_id=?", host).Scan(&n1m)
-	if n5 != 720 || n1m != 60 {
-		t.Fatalf("rows: 5s=%d (want 720) 1m=%d (want 60)", n5, n1m)
+	if n10 != 360 || n1m != 60 {
+		t.Fatalf("rows: 10s=%d (want 360) 1m=%d (want 60)", n10, n1m)
 	}
 
 	// Twice: the rollup must be idempotent.

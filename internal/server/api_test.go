@@ -62,7 +62,7 @@ func vals(p []*float64) []any {
 }
 
 func TestHistoryStep(t *testing.T) {
-	for rg, want := range map[string]int64{"1h": 5, "6h": 60, "24h": 60, "7d": 420, "30d": 3600, "1y": 21600} {
+	for rg, want := range map[string]int64{"1h": 10, "6h": 60, "24h": 60, "7d": 420, "30d": 3600, "1y": 21600} {
 		r := historyRanges[rg]
 		step := historyStep(r.span, r.step)
 		if step != want || int64(r.span/time.Second)/step > historyMaxPoints {
@@ -111,16 +111,16 @@ func TestHistoryRingTail(t *testing.T) {
 	ctx := context.Background()
 	srv, st, db := newTestServer(t)
 	now := time.Now().Unix()
-	base := now - now%5 - 60
+	base := now - now%10 - 60
 	for i, cpu := range []float64{10, 20} {
-		if _, err := db.ExecContext(ctx, "INSERT INTO host_5s (host_id, ts, cpu, cpu_max) VALUES ('h', ?, ?, ?)", base+int64(i)*5, cpu, cpu+1); err != nil {
+		if _, err := db.ExecContext(ctx, "INSERT INTO host_10s (host_id, ts, cpu, cpu_max) VALUES ('h', ?, ?, ?)", base+int64(i)*10, cpu, cpu+1); err != nil {
 			t.Fatal(err)
 		}
 	}
 	h := &hostState{id: "h", name: "h", static: &proto.Static{MemTotal: 200}}
 	h.ring = append(h.ring, proto.Sample{TS: base*1000 + 500, CPU: 99}) // already stored
-	for i := range 10 {
-		h.ring = append(h.ring, proto.Sample{TS: (base+10+int64(i))*1000 + 200, CPU: float64(i), MemUsed: 50})
+	for i := range 20 {
+		h.ring = append(h.ring, proto.Sample{TS: (base+20+int64(i))*1000 + 200, CPU: float64(i), MemUsed: 50})
 	}
 	st.hosts["h"] = h
 	rec := call(srv.handleHistory, "GET", "/api/hosts/h/history?range=1h", "", "id", "h")
@@ -128,14 +128,14 @@ func TestHistoryRingTail(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	want := []int64{base, base + 5, base + 10, base + 15}
+	want := []int64{base, base + 10, base + 20, base + 30}
 	if len(out.TS) != 4 || out.TS[0] != want[0] || out.TS[3] != want[3] {
 		t.Fatalf("ts %v, want %v", out.TS, want)
 	}
-	if got := vals(out.CPU); got[0] != 10.0 || got[1] != 20.0 || got[2] != 2.0 || got[3] != 7.0 {
+	if got := vals(out.CPU); got[0] != 10.0 || got[1] != 20.0 || got[2] != 4.5 || got[3] != 14.5 {
 		t.Errorf("cpu: %v", got)
 	}
-	if got := vals(out.CPUMax); got[2] != 4.0 || got[3] != 9.0 {
+	if got := vals(out.CPUMax); got[2] != 9.0 || got[3] != 19.0 {
 		t.Errorf("cpu_max: %v", got)
 	}
 	if got := vals(out.Mem); got[2] != 25.0 {

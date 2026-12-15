@@ -41,13 +41,13 @@ func measureWAL(t *testing.T, ctrs int, batched bool) int64 {
 	base := time.Now().Add(-3 * time.Hour).Truncate(time.Hour).Unix()
 	wave := func(i int) map[string][]row {
 		ts := base + int64(i)*5
-		out := map[string][]row{"host_5s": {hostRow("host_5s", "h", ts, 1, 5)}}
+		out := map[string][]row{"host_10s": {hostRow("host_10s", "h", ts, 1, 5)}}
 		for c := 0; c < ctrs; c++ {
-			out["container_5s"] = append(out["container_5s"], ctrRow("container_5s", "h", "c"+string(rune('a'+c%26))+string(rune('a'+c/26)), ts, 1))
+			out["container_10s"] = append(out["container_10s"], ctrRow("container_10s", "h", "c"+string(rune('a'+c%26))+string(rune('a'+c/26)), ts, 1))
 		}
 		if i%12 == 11 { // a minute ended
 			out["host_1m"] = []row{hostRow("host_1m", "h", ts-55, 1, 60)}
-			for _, r := range out["container_5s"] {
+			for _, r := range out["container_10s"] {
 				out["container_1m"] = append(out["container_1m"], ctrRow("container_1m", "h", r.vals[1].(string), ts-55, 1))
 			}
 		}

@@ -12,21 +12,21 @@ import (
 	"monitoring/internal/proto"
 )
 
-// Storage tiers. Samples arrive every 1 s (someone watching) or 5 s; the
-// 5 s and 1 min tiers are aggregated in memory and written once per bucket.
+// Storage tiers. Samples arrive every 1 s (someone watching) or 10 s; the
+// 10 s and 1 min tiers are aggregated in memory and written once per bucket.
 // The 1 h tier is computed in SQL from the 1 min tier.
 var (
 	hostCols    = []string{"cpu", "mem", "swap", "load1", "temp", "power", "disk_r", "disk_w", "net_rx", "net_tx"}
 	hostMaxCols = map[string]string{"cpu": "cpu_max", "mem": "mem_max", "temp": "temp_max"}
 	ctrCols     = []string{"cpu", "mem", "net_rx", "net_tx", "blk_r", "blk_w"}
 	ctrMaxCols  = map[string]string{"cpu": "cpu_max", "mem": "mem_max"}
-	// Only the 1h history range reads the 5 s tier; 3 h covers it plus the
+	// Only the 1h history range reads the 10 s tier; 3 h covers it plus the
 	// 1 h window in which late samples are still accepted.
-	tiers         = []tier{{"5s", 5, 3 * time.Hour}, {"1m", 60, 30 * 24 * time.Hour}, {"1h", 3600, 366 * 24 * time.Hour}}
+	tiers         = []tier{{"10s", 10, 3 * time.Hour}, {"1m", 60, 30 * 24 * time.Hour}, {"1h", 3600, 366 * 24 * time.Hour}}
 	inMemoryTiers = tiers[:2]
 
 	// writerTables are the tables the writer fills (and merges into).
-	writerTables = []string{"host_5s", "host_1m", "container_5s", "container_1m"}
+	writerTables = []string{"host_10s", "host_1m", "container_10s", "container_1m"}
 	// Column lists of the writer's rows, shared by every row of a table.
 	hostRowCols = rowCols([]string{"host_id", "ts"}, hostCols, hostMaxCols)
 	ctrRowCols  = rowCols([]string{"host_id", "name", "ts"}, ctrCols, ctrMaxCols)
@@ -87,7 +87,7 @@ type row struct {
 	at    int64 // unix s when it was emitted (retry age limit)
 }
 
-// Aggregator turns raw samples into 5 s and 1 min rows.
+// Aggregator turns raw samples into 10 s and 1 min rows.
 type Aggregator struct {
 	mu      sync.Mutex
 	buckets map[bucketKey]*bucket

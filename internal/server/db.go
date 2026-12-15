@@ -160,6 +160,13 @@ func (s *Store) migrate(ctx context.Context) error {
 	if s.SQLite {
 		schema = schemaSQLite
 	}
+	// The finest tier was 5 s before it became 10 s: keep its rows (the
+	// history query folds them into 10 s steps) under the new name.
+	for _, t := range [][2]string{{"host_5s", "host_10s"}, {"container_5s", "container_10s"}} {
+		if err := s.renameTable(ctx, t[0], t[1]); err != nil {
+			return fmt.Errorf("테이블 이름 변경 실패 (%s → %s): %w", t[0], t[1], err)
+		}
+	}
 	for _, stmt := range strings.Split(schema, "-- next") {
 		stmt = strings.TrimSpace(stmt)
 		if stmt == "" || isOnlyComments(stmt) {
@@ -177,7 +184,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.addColumn(ctx, "hosts", "pending_secret", "VARCHAR(64) NULL"); err != nil {
 		return err
 	}
-	// Samples behind each 5 s / 1 min row, so a bucket written again (late
+	// Samples behind each 10 s / 1 min row, so a bucket written again (late
 	// samples, a restart mid-bucket) is merged by weight, not overwritten.
 	// Rows from before this column count as one sample.
 	for _, t := range writerTables {
@@ -186,12 +193,48 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	// Retention deletes by ts; without an index each batch scans the table.
-	for _, t := range []string{"host_5s", "host_1m", "host_1h", "container_5s", "container_1m", "container_1h", "disk_1h"} {
+	for _, t := range []string{"host_10s", "host_1m", "host_1h", "container_10s", "container_1m", "container_1h", "disk_1h"} {
 		if err := s.ensureIndex(ctx, t, t+"_ts", "ts"); err != nil {
 			return fmt.Errorf("인덱스 생성 실패 (%s): %w", t, err)
 		}
 	}
 	return nil
+}
+
+// tableExists reports whether the table is in the current database.
+func (s *Store) tableExists(ctx context.Context, table string) (bool, error) {
+	q := "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?"
+	if s.SQLite {
+		q = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?"
+	}
+	var n int
+	err := s.QueryRowContext(ctx, q, table).Scan(&n)
+	return n > 0, err
+}
+
+// renameTable renames from to to once: only while from exists and to does
+// not. Its retention index keeps the old name; it is dropped here and
+// ensureIndex creates the one named after the new table.
+func (s *Store) renameTable(ctx context.Context, from, to string) error {
+	if ok, err := s.tableExists(ctx, from); err != nil || !ok {
+		return err
+	}
+	if ok, err := s.tableExists(ctx, to); err != nil || ok {
+		return err
+	}
+	if _, err := s.ExecContext(ctx, "ALTER TABLE "+from+" RENAME TO "+to); err != nil {
+		return err
+	}
+	if s.SQLite {
+		_, err := s.ExecContext(ctx, "DROP INDEX IF EXISTS "+from+"_ts")
+		return err
+	}
+	var n int
+	if err := s.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=?", to, from+"_ts").Scan(&n); err != nil || n == 0 {
+		return err
+	}
+	_, err := s.ExecContext(ctx, "ALTER TABLE "+to+" DROP INDEX "+from+"_ts")
+	return err
 }
 
 // ensureIndex creates an index once. MySQL 8 has no CREATE INDEX IF NOT
@@ -247,7 +290,7 @@ func (s *Store) upsertTail(cols []string) string {
 	return " ON DUPLICATE KEY UPDATE " + strings.Join(parts, ",")
 }
 
-// mergeTail is the upsert clause for the writer's 5 s and 1 min rows. A
+// mergeTail is the upsert clause for the writer's 10 s and 1 min rows. A
 // bucket written a second time (samples that arrived after it was stored,
 // or the rest of a bucket after a restart) is merged with the stored row:
 // averages weighted by the sample count n, maxima by the larger value, and
@@ -292,7 +335,7 @@ func (s *Store) writable(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, txTimeout)
 	defer cancel()
 	return withTx(ctx, s, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "DELETE FROM host_5s WHERE 1=0")
+		_, err := tx.ExecContext(ctx, "DELETE FROM host_10s WHERE 1=0")
 		return err
 	})
 }

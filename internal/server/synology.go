@@ -41,7 +41,7 @@ import (
 //     a URL. The login session is reused instead of logging in every poll.
 
 const (
-	nasFastEvery = 5 * time.Second  // utilisation, idle
+	nasFastEvery = 10 * time.Second // utilisation, idle (= idleInterval)
 	nasLiveEvery = time.Second      // while someone watches the dashboard
 	nasSlowEvery = 60 * time.Second // volumes, disks, temperature
 	nasInfoEvery = 10 * time.Minute // model, DSM version, hostname
@@ -510,7 +510,7 @@ func (m *nasManager) run(ctx context.Context, n nasConfig) {
 			wait = max(wait-time.Since(start), 100*time.Millisecond)
 		}
 		// Sleep in short steps so a viewer opening the dashboard switches an
-		// idle (5 s) poller to live polling at once.
+		// idle (10 s) poller to live polling at once.
 		for end := time.Now().Add(wait); time.Now().Before(end); {
 			if err == nil && m.srv.state.Interval() == liveInterval && time.Since(start) >= nasLiveEvery {
 				break

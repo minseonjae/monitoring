@@ -255,7 +255,7 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func purgeHost(ctx context.Context, db *Store, id string) {
-	for _, t := range []string{"host_5s", "host_1m", "host_1h", "container_5s", "container_1m", "container_1h", "disk_1h", "alerts"} {
+	for _, t := range []string{"host_10s", "host_1m", "host_1h", "container_10s", "container_1m", "container_1h", "disk_1h", "alerts"} {
 		if err := db.deleteAll(ctx, 1<<20, t, "host_id = ?", id); err != nil {
 			log.Printf("%s 삭제 실패 (%s): %v", t, id, err)
 		}
@@ -287,7 +287,7 @@ var historyRanges = map[string]struct {
 	table string
 	step  int64
 }{
-	"1h":  {time.Hour, "5s", 5},
+	"1h":  {time.Hour, "10s", 10},
 	"6h":  {6 * time.Hour, "1m", 60}, // 1-minute averages, like 24h: 360 points
 	"24h": {24 * time.Hour, "1m", 60},
 	"7d":  {7 * 24 * time.Hour, "1m", 60},
@@ -443,7 +443,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, "history rows", err)
 		return
 	}
-	if rg.table == "5s" {
+	if rg.table == "10s" {
 		s.state.historyTail(id, name, last, acc.add)
 	}
 	acc.flush()

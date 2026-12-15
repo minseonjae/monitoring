@@ -33,7 +33,7 @@ func openTestStore(t *testing.T) *Store {
 	return db
 }
 
-// hostRow builds a host_5s/host_1m row with every value set to v.
+// hostRow builds a host_10s/host_1m row with every value set to v.
 func hostRow(table, host string, ts int64, v float64, n int64) row {
 	r := row{table: table, cols: hostRowCols, vals: []any{host, ts}, at: time.Now().Unix()}
 	for range hostRowCols[2 : len(hostRowCols)-1] {
@@ -67,9 +67,9 @@ func TestWriteRowsOneTransaction(t *testing.T) {
 	db := openTestStore(t)
 	ctx := context.Background()
 	rows := []row{
-		hostRow("host_5s", "h", 100, 1, 1),
+		hostRow("host_10s", "h", 100, 1, 1),
 		hostRow("host_1m", "h", 60, 1, 1),
-		ctrRow("container_5s", "h", "web", 100, 1),
+		ctrRow("container_10s", "h", "web", 100, 1),
 		ctrRow("container_1m", "h", "web", 60, 1),
 	}
 	bad := ctrRow("container_1m", "h", "db", 60, 1)
@@ -98,12 +98,12 @@ func TestWriteRowsSplitsStatements(t *testing.T) {
 	n := maxStmtVars/len(hostRowCols) + 500
 	rows := make([]row, n)
 	for i := range rows {
-		rows[i] = hostRow("host_5s", "h", int64(i*5), 1, 1)
+		rows[i] = hostRow("host_10s", "h", int64(i*5), 1, 1)
 	}
 	if err := db.writeRows(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
-	if got := count(t, db, "SELECT COUNT(*) FROM host_5s"); got != n {
+	if got := count(t, db, "SELECT COUNT(*) FROM host_10s"); got != n {
 		t.Fatalf("%d rows, want %d", got, n)
 	}
 }
@@ -115,13 +115,13 @@ func TestWriterDropsPoisonRow(t *testing.T) {
 	agg := NewAggregator()
 	w := &writer{db: db, agg: agg}
 	for i := 0; i < 100; i++ {
-		w.add(hostRow("host_5s", "h", int64(i*5), 1, 1))
+		w.add(hostRow("host_10s", "h", int64(i*5), 1, 1))
 	}
-	bad := hostRow("host_5s", "h", 9999, 1, 1)
+	bad := hostRow("host_10s", "h", 9999, 1, 1)
 	bad.vals[0] = nil
 	w.rows = append(w.rows[:37], append([]row{bad}, w.rows[37:]...)...)
 	w.flush(context.Background(), time.Now())
-	if got := count(t, db, "SELECT COUNT(*) FROM host_5s"); got != 100 {
+	if got := count(t, db, "SELECT COUNT(*) FROM host_10s"); got != 100 {
 		t.Fatalf("%d rows stored, want 100", got)
 	}
 	if len(w.rows) != 0 || !w.failingSince.IsZero() || agg.Busy() != 0 {
@@ -143,7 +143,7 @@ func TestWriterKeepsRowsWhileDBDown(t *testing.T) {
 	db.Close() // the outage
 	now := time.Now()
 	for i := 0; i < 50; i++ {
-		w.add(hostRow("host_5s", "h", int64(i*5), 1, 1))
+		w.add(hostRow("host_10s", "h", int64(i*5), 1, 1))
 	}
 	w.flush(ctx, now)
 	if len(w.rows) != 50 || w.failingSince.IsZero() || w.backoff != retryMin {
@@ -167,7 +167,7 @@ func TestWriterKeepsRowsWhileDBDown(t *testing.T) {
 	defer db2.Close()
 	w.db = db2
 	w.flush(ctx, now.Add(time.Minute))
-	if got := count(t, db2, "SELECT COUNT(*) FROM host_5s"); got != 50 {
+	if got := count(t, db2, "SELECT COUNT(*) FROM host_10s"); got != 50 {
 		t.Fatalf("%d rows after recovery, want 50", got)
 	}
 	if agg.Busy() != 0 || !w.failingSince.IsZero() || len(w.rows) != 0 {
@@ -189,7 +189,7 @@ func TestWriterEmptyBacklogIsNotRecovery(t *testing.T) {
 	db.Close()
 	now := time.Now()
 	for i := range 10 {
-		r := hostRow("host_5s", "h", int64(i*5), 1, 1)
+		r := hostRow("host_10s", "h", int64(i*5), 1, 1)
 		r.at = now.Unix()
 		w.add(r)
 	}
@@ -221,14 +221,14 @@ func TestWriterDropsRowsOfDeletedHost(t *testing.T) {
 	db := openTestStore(t)
 	agg := NewAggregator()
 	w := &writer{db: db, agg: agg}
-	w.add(hostRow("host_5s", "gone", 5, 1, 1))
-	w.add(hostRow("host_5s", "kept", 5, 1, 1))
+	w.add(hostRow("host_10s", "gone", 5, 1, 1))
+	w.add(hostRow("host_10s", "kept", 5, 1, 1))
 	agg.Forget("gone")
 	w.flush(context.Background(), time.Now())
-	if n := count(t, db, "SELECT COUNT(*) FROM host_5s WHERE host_id='gone'"); n != 0 {
+	if n := count(t, db, "SELECT COUNT(*) FROM host_10s WHERE host_id='gone'"); n != 0 {
 		t.Fatal("row of a deleted host written")
 	}
-	if n := count(t, db, "SELECT COUNT(*) FROM host_5s WHERE host_id='kept'"); n != 1 {
+	if n := count(t, db, "SELECT COUNT(*) FROM host_10s WHERE host_id='kept'"); n != 1 {
 		t.Fatal("row of another host lost")
 	}
 }
@@ -386,15 +386,15 @@ func TestAggregatorSkipsResendsAndPartial(t *testing.T) {
 	a.Add("h", smp(1), 0, 0)
 	a.Add("h", smp(1), 0, 0) // re-send
 	a.Add("h", smp(0), 0, 0)
-	if b := a.buckets[bucketKey{host: "h", secs: 5}]; b == nil || b.n != 2 {
+	if b := a.buckets[bucketKey{host: "h", secs: 10}]; b == nil || b.n != 2 {
 		t.Fatalf("bucket counts re-sent samples: %+v", b)
 	}
-	if b := a.buckets[bucketKey{host: "h", name: "new", secs: 5}]; b != nil {
+	if b := a.buckets[bucketKey{host: "h", name: "new", secs: 10}]; b != nil {
 		t.Fatal("partial container aggregated")
 	}
 	a.Forget("h")
 	a.Add("h", smp(0), 0, 0) // after a delete and re-add the host starts afresh
-	if b := a.buckets[bucketKey{host: "h", secs: 5}]; b == nil || b.n != 1 {
+	if b := a.buckets[bucketKey{host: "h", secs: 10}]; b == nil || b.n != 1 {
 		t.Fatal("forgotten host not accepted again")
 	}
 }
@@ -408,14 +408,14 @@ func TestPurgeLoopsUntilDone(t *testing.T) {
 	n := 2*purgeBatch + 123
 	rows := make([]row, 0, n+1)
 	for i := 0; i < n; i++ {
-		rows = append(rows, hostRow("host_5s", "h", old-int64(i), 1, 1))
+		rows = append(rows, hostRow("host_10s", "h", old-int64(i), 1, 1))
 	}
-	rows = append(rows, hostRow("host_5s", "h", now.Unix(), 1, 1))
+	rows = append(rows, hostRow("host_10s", "h", now.Unix(), 1, 1))
 	if err := db.writeRows(ctx, rows); err != nil {
 		t.Fatal(err)
 	}
 	PurgeOld(ctx, db, now, time.Minute)
-	if got := count(t, db, "SELECT COUNT(*) FROM host_5s"); got != 1 {
+	if got := count(t, db, "SELECT COUNT(*) FROM host_10s"); got != 1 {
 		t.Fatalf("%d rows left, want only the fresh one", got)
 	}
 }
@@ -429,7 +429,7 @@ func TestPurgeLetsWritersIn(t *testing.T) {
 	old := now.Add(-tiers[0].retention - time.Hour).Unix()
 	rows := make([]row, 0, 4*purgeBatch)
 	for i := range 4 * purgeBatch {
-		rows = append(rows, hostRow("host_5s", "h", old-int64(i), 1, 1))
+		rows = append(rows, hostRow("host_10s", "h", old-int64(i), 1, 1))
 	}
 	if err := db.writeRows(ctx, rows); err != nil {
 		t.Fatal(err)
@@ -440,7 +440,7 @@ func TestPurgeLetsWritersIn(t *testing.T) {
 		PurgeOld(ctx, db, now, time.Minute)
 	}()
 	time.Sleep(10 * time.Millisecond)
-	if err := db.writeRows(ctx, []row{hostRow("host_5s", "w", now.Unix(), 1, 1)}); err != nil {
+	if err := db.writeRows(ctx, []row{hostRow("host_10s", "w", now.Unix(), 1, 1)}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -449,7 +449,7 @@ func TestPurgeLetsWritersIn(t *testing.T) {
 	default:
 	}
 	<-purged
-	if got := count(t, db, "SELECT COUNT(*) FROM host_5s"); got != 1 {
+	if got := count(t, db, "SELECT COUNT(*) FROM host_10s"); got != 1 {
 		t.Fatalf("%d rows left, want only the fresh one", got)
 	}
 
@@ -460,7 +460,7 @@ func TestPurgeLetsWritersIn(t *testing.T) {
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
 	PurgeOld(cctx, db, now, time.Minute)
-	if got := count(t, db, "SELECT COUNT(*) FROM host_5s"); got != len(rows)+1 {
+	if got := count(t, db, "SELECT COUNT(*) FROM host_10s"); got != len(rows)+1 {
 		t.Fatalf("%d rows left after a cancelled purge, want %d", got, len(rows)+1)
 	}
 }

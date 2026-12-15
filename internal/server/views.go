@@ -69,7 +69,14 @@ func (s *State) summaryLocked(h *hostState, now time.Time) hostSummary {
 		v.OS, v.OSVersion, v.Hostname = st.OS, st.OSVersion, st.Hostname
 		v.CPUModel, v.Threads, v.MemTotal, v.Docker = st.CPUModel, st.CPUThreads, st.MemTotal, st.Docker
 		if st.BootTime > 0 {
-			v.Uptime = now.Unix() - st.BootTime
+			// As of the last report, not now: a frame then changes only
+			// when data does, so the live stream can skip unchanged ones
+			// (and an offline host's uptime stops at its last report).
+			at := now
+			if !h.lastSeen.IsZero() {
+				at = h.lastSeen
+			}
+			v.Uptime = at.Unix() - st.BootTime
 		}
 	}
 	for _, d := range h.disks {
@@ -215,7 +222,7 @@ func (s *State) RecentLite(id string) (*recentLite, bool) {
 	return r, true
 }
 
-// historyTail feeds add with the in-memory samples whose 5 s bucket starts
+// historyTail feeds add with the in-memory samples whose 10 s bucket starts
 // after the newest stored row, as rows in the history column order (host,
 // or the container only). The DB writer flushes in batches, so without
 // this the newest minute of the 1 h chart would be missing.
@@ -233,11 +240,11 @@ func (s *State) historyTail(id, container string, after int64, add func(ts int64
 	for i := range h.ring {
 		smp := &h.ring[i]
 		ts := smp.TS / 1000
-		if ts-ts%5 <= after {
+		if ts-ts%tiers[0].secs <= after {
 			continue
 		}
 		if container == "" {
-			// Same columns as host_5s; each *_max gets the raw value, the
+			// Same columns as host_10s; each *_max gets the raw value, the
 			// bucket keeps the largest.
 			cpu, mem, swap := f(smp.CPU), share(smp.MemUsed, memTotal), share(smp.SwapUsed, swapTotal)
 			add(ts, []*float64{cpu, cpu, mem, mem, swap, nil, smp.TempCPU, smp.TempCPU, smp.PowerW,

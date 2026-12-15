@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	defaultInterval = 5 * time.Second
+	defaultInterval = 10 * time.Second // the server's idle interval
 	pushTimeout     = 5 * time.Second
 
 	// Retry waits after failed pushes: a random time up to 5, 10, 20 s ...
@@ -305,7 +305,7 @@ func (r *Runner) sampleLoop(ctx context.Context) {
 	defer t.Stop()
 	for {
 		// Align to whole multiples of the interval so samples from all hosts
-		// fall into the same 5 s buckets on the server.
+		// fall into the same 10 s buckets on the server.
 		iv := r.interval()
 		t.Reset(time.Until(time.Now().Truncate(iv).Add(iv)))
 		select {

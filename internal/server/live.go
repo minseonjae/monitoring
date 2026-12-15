@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,14 +13,14 @@ import (
 
 // handleEvents streams live data with Server-Sent Events.
 //
-//	GET /api/events            overview every second
+//	GET /api/events            overview when it changes (checked every second)
 //	GET /api/events?host=ID    overview + that host's full detail
 //	GET /api/events?docker=1   overview + the Docker page
 //	...&ov=0                   a small "badge" event {"alerts": n} instead
 //	                           of the overview, for pages without host cards
 //
 // SSE needs no extra library and survives reverse proxies; while at least one
-// client is connected, agents are told to sample every second.
+// client is connected, agents are told to sample every second (liveInterval).
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	hostID := r.URL.Query().Get("host")
@@ -48,12 +49,28 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		return rc.Flush()
 	}
+	// The stream ticks every second, but a frame equal to the one this
+	// stream last sent (no new sample since; a NAS answering slowly) is
+	// skipped, unless
+	// liveResend has passed (keeps proxies from closing an idle stream).
+	type sent struct {
+		b  []byte
+		at time.Time
+	}
+	last := map[string]sent{}
+	sendNew := func(event string, b []byte, now time.Time) error {
+		if p, ok := last[event]; ok && bytes.Equal(p.b, b) && now.Sub(p.at) < liveResend {
+			return nil
+		}
+		last[event] = sent{b, now}
+		return send(event, b)
+	}
 	frame := func(event, key string, now time.Time, build func() (any, bool)) error {
 		b, err := s.liveFrame(key, now, build)
 		if err != nil || b == nil {
 			return err
 		}
-		return send(event, b)
+		return sendNew(event, b, now)
 	}
 
 	push := func() error {
@@ -81,7 +98,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				gone, _ := json.Marshal(map[string]string{"id": hostID})
 				return send("gone", gone)
 			}
-			return send("host", b)
+			return sendNew("host", b, now)
 		}
 		return nil
 	}
@@ -132,6 +149,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// liveResend: an unchanged frame is sent again after this long.
+const liveResend = 15 * time.Second
 
 // liveFrameTTL: how long a marshalled live payload is reused. Every open
 // stream sends once a second; within this window they all share one

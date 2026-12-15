@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS hosts (
   last_seen   BIGINT       NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 -- next
-CREATE TABLE IF NOT EXISTS host_5s (
+CREATE TABLE IF NOT EXISTS host_10s (
   host_id CHAR(36) NOT NULL, ts INT UNSIGNED NOT NULL,
   cpu FLOAT NULL, cpu_max FLOAT NULL, mem FLOAT NULL, mem_max FLOAT NULL, swap FLOAT NULL,
   load1 FLOAT NULL, temp FLOAT NULL, temp_max FLOAT NULL, power FLOAT NULL,
@@ -44,20 +44,20 @@ CREATE TABLE IF NOT EXISTS host_5s (
   PRIMARY KEY (host_id, ts)
 ) ENGINE=InnoDB;
 -- next
-CREATE TABLE IF NOT EXISTS host_1m LIKE host_5s;
+CREATE TABLE IF NOT EXISTS host_1m LIKE host_10s;
 -- next
-CREATE TABLE IF NOT EXISTS host_1h LIKE host_5s;
+CREATE TABLE IF NOT EXISTS host_1h LIKE host_10s;
 -- next
-CREATE TABLE IF NOT EXISTS container_5s (
+CREATE TABLE IF NOT EXISTS container_10s (
   host_id CHAR(36) NOT NULL, name VARCHAR(128) NOT NULL, ts INT UNSIGNED NOT NULL,
   cpu FLOAT NULL, cpu_max FLOAT NULL, mem DOUBLE NULL, mem_max DOUBLE NULL,
   net_rx DOUBLE NULL, net_tx DOUBLE NULL, blk_r DOUBLE NULL, blk_w DOUBLE NULL,
   PRIMARY KEY (host_id, name, ts)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 -- next
-CREATE TABLE IF NOT EXISTS container_1m LIKE container_5s;
+CREATE TABLE IF NOT EXISTS container_1m LIKE container_10s;
 -- next
-CREATE TABLE IF NOT EXISTS container_1h LIKE container_5s;
+CREATE TABLE IF NOT EXISTS container_1h LIKE container_10s;
 -- next
 CREATE TABLE IF NOT EXISTS disk_1h (
   host_id CHAR(36) NOT NULL, mount VARCHAR(255) NOT NULL, ts INT UNSIGNED NOT NULL,

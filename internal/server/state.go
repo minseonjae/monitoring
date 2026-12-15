@@ -17,9 +17,13 @@ import (
 )
 
 const (
-	liveInterval = 1 // seconds, while a browser is connected
-	idleInterval = 5
-	ringWindow   = 10 * time.Minute // recent 1 s samples kept for chart seeding
+	liveInterval = 1  // seconds, while a browser is connected
+	idleInterval = 10 // seconds otherwise: one sample per 10 s stored row
+	// offlineAfter: a host silent this long is shown offline. Samples are
+	// aligned to the interval, so at 10 s one late or failed push is enough;
+	// the offline alert waits for its own (longer) OfflineSec.
+	offlineAfter = 15 * time.Second
+	ringWindow   = 10 * time.Minute // recent live samples kept for chart seeding
 	ringMax      = 700              // hard cap per host, whatever the timestamps say
 )
 
@@ -455,8 +459,7 @@ func (s *State) names() map[string]string {
 }
 
 func (s *State) online(h *hostState, now time.Time) bool {
-	// Three missed idle intervals plus slack.
-	return !h.lastSeen.IsZero() && now.Sub(h.lastSeen) < time.Duration(idleInterval*3+2)*time.Second
+	return !h.lastSeen.IsZero() && now.Sub(h.lastSeen) < offlineAfter
 }
 
 func (s *State) add(h *hostState) {

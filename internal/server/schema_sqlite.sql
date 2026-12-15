@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS hosts (
   last_seen   INTEGER NULL
 );
 -- next
-CREATE TABLE IF NOT EXISTS host_5s (
+CREATE TABLE IF NOT EXISTS host_10s (
   host_id TEXT NOT NULL, ts INTEGER NOT NULL,
   cpu REAL, cpu_max REAL, mem REAL, mem_max REAL, swap REAL,
   load1 REAL, temp REAL, temp_max REAL, power REAL,
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS host_1h (
   PRIMARY KEY (host_id, ts)
 );
 -- next
-CREATE TABLE IF NOT EXISTS container_5s (
+CREATE TABLE IF NOT EXISTS container_10s (
   host_id TEXT NOT NULL, name TEXT NOT NULL, ts INTEGER NOT NULL,
   cpu REAL, cpu_max REAL, mem REAL, mem_max REAL,
   net_rx REAL, net_tx REAL, blk_r REAL, blk_w REAL,

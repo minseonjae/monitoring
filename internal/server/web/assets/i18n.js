@@ -115,8 +115,8 @@ const I18N = {
     '에서 지문(SHA-256)이 같은지 확인한 뒤 신뢰하세요. 이후로는 이 인증서만 허용합니다.':
       ' that the SHA-256 fingerprint matches, then trust it. From then on only this certificate is accepted.',
     '이 인증서를 신뢰하고 계속': 'Trust this certificate and continue', 'NAS 연결 수정': 'Edit NAS connection',
-    'NAS에는 아무것도 설치하지 않습니다. 서버가 DSM API로 5초마다(보는 중에는 1초마다) 상태를 읽습니다.':
-      'Nothing is installed on the NAS. The server reads its status over the DSM API every 5 s (every 1 s while you watch).',
+    'NAS에는 아무것도 설치하지 않습니다. 서버가 DSM API로 10초마다(보는 중에는 1초마다) 상태를 읽습니다.':
+      'Nothing is installed on the NAS. The server reads its status over the DSM API every 10 s (every 1 s while you watch).',
     'DSM 주소': 'DSM address',
     'DSM 계정 (administrators 그룹, 2단계 인증 끔 — 모니터링 전용 계정 권장)': 'DSM account (administrators group, 2-step verification off — a dedicated account is best)',
     '비밀번호 (다시 입력)': 'Password (enter again)', '취소': 'Cancel',
@@ -303,8 +303,8 @@ const I18N = {
     '에서 지문(SHA-256)이 같은지 확인한 뒤 신뢰하세요. 이후로는 이 인증서만 허용합니다.':
       ' で指紋 (SHA-256) が一致することを確認してから信頼してください。以後はこの証明書だけを受け付けます。',
     '이 인증서를 신뢰하고 계속': 'この証明書を信頼して続行', 'NAS 연결 수정': 'NAS 接続の編集',
-    'NAS에는 아무것도 설치하지 않습니다. 서버가 DSM API로 5초마다(보는 중에는 1초마다) 상태를 읽습니다.':
-      'NAS には何もインストールしません。サーバーが DSM API で5秒ごと (表示中は1秒ごと) に状態を読み取ります。',
+    'NAS에는 아무것도 설치하지 않습니다. 서버가 DSM API로 10초마다(보는 중에는 1초마다) 상태를 읽습니다.':
+      'NAS には何もインストールしません。サーバーが DSM API で10秒ごと (表示中は1秒ごと) に状態を読み取ります。',
     'DSM 주소': 'DSM アドレス',
     'DSM 계정 (administrators 그룹, 2단계 인증 끔 — 모니터링 전용 계정 권장)': 'DSM アカウント (administrators グループ、2段階認証オフ — 監視専用アカウント推奨)',
     '비밀번호 (다시 입력)': 'パスワード (再入力)', '취소': 'キャンセル',
