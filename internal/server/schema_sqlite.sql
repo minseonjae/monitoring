@@ -86,6 +86,15 @@ CREATE TABLE IF NOT EXISTS disk_1h (
   PRIMARY KEY (host_id, mount, ts)
 );
 -- next
+CREATE TABLE IF NOT EXISTS dashboards (
+  id         TEXT    NOT NULL PRIMARY KEY,
+  owner_id   INTEGER NULL,
+  name       TEXT    NOT NULL,
+  widgets    TEXT    NOT NULL,
+  position   INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+-- next
 CREATE TABLE IF NOT EXISTS settings (
   k TEXT NOT NULL PRIMARY KEY,
   v TEXT NOT NULL

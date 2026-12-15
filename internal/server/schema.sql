@@ -65,6 +65,15 @@ CREATE TABLE IF NOT EXISTS disk_1h (
   PRIMARY KEY (host_id, mount, ts)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 -- next
+CREATE TABLE IF NOT EXISTS dashboards (
+  id         CHAR(36)     NOT NULL PRIMARY KEY,
+  owner_id   INT UNSIGNED NULL,
+  name       VARCHAR(128) NOT NULL,
+  widgets    MEDIUMTEXT   NOT NULL,
+  position   INT          NOT NULL DEFAULT 0,
+  updated_at BIGINT       NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+-- next
 CREATE TABLE IF NOT EXISTS settings (
   k VARCHAR(64) NOT NULL PRIMARY KEY,
   v MEDIUMTEXT  NOT NULL

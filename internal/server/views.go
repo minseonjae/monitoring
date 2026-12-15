@@ -22,6 +22,7 @@ type hostSummary struct {
 	Uptime     int64     `json:"uptime,omitempty"`
 	CPU        *float64  `json:"cpu,omitempty"`
 	MemUsed    uint64    `json:"mem_used,omitempty"`
+	TS         int64     `json:"ts,omitempty"` // time of the newest sample, ms (online only)
 	Load       []float64 `json:"load,omitempty"`
 	Temp       *float64  `json:"temp,omitempty"`
 	Power      *float64  `json:"power,omitempty"`
@@ -88,7 +89,7 @@ func (s *State) summaryLocked(h *hostState, now time.Time) hostSummary {
 		}
 	}
 	if smp := h.last; smp != nil && v.Online {
-		v.CPU = f(smp.CPU)
+		v.CPU, v.TS = f(smp.CPU), smp.TS
 		v.MemUsed, v.Load, v.Temp, v.Power = smp.MemUsed, smp.Load, smp.TempCPU, smp.PowerW
 		v.DiskR, v.DiskW, v.NetRx, v.NetTx = smp.DiskRead, smp.DiskWrite, smp.NetRx, smp.NetTx
 		v.DockerErr = smp.DockerErr
@@ -145,6 +146,7 @@ type recentSeries struct {
 	NetTx      []float64             `json:"net_tx"`
 	DiskR      []float64             `json:"disk_r"`
 	DiskW      []float64             `json:"disk_w"`
+	Power      []*float64            `json:"power"`
 	Containers map[string]*ctrSeries `json:"containers"`
 }
 
@@ -171,11 +173,12 @@ func (s *State) Recent(id, only string) (*recentSeries, bool) {
 	r := &recentSeries{
 		TS: make([]int64, n), CPU: make([]float64, n), Mem: make([]uint64, n), Temp: make([]*float64, n),
 		NetRx: make([]float64, n), NetTx: make([]float64, n), DiskR: make([]float64, n), DiskW: make([]float64, n),
-		Containers: map[string]*ctrSeries{},
+		Power: make([]*float64, n), Containers: map[string]*ctrSeries{},
 	}
 	for i, smp := range h.ring {
 		r.TS[i], r.CPU[i], r.Mem[i], r.Temp[i] = smp.TS, smp.CPU, smp.MemUsed, smp.TempCPU
 		r.NetRx[i], r.NetTx[i], r.DiskR[i], r.DiskW[i] = smp.NetRx, smp.NetTx, smp.DiskRead, smp.DiskWrite
+		r.Power[i] = smp.PowerW
 		for _, c := range smp.Containers {
 			if c.State != "running" || (only != "" && c.Name != only) {
 				continue

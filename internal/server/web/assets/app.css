@@ -26,6 +26,10 @@
   --accent: #5fb3a1;
   --c1: #5fb3a1;   /* primary series */
   --c2: #7aa2d6;   /* secondary series */
+  /* Overlaid series (dashboard charts), in fixed order. Checked for colour
+     vision deficiency against --panel in each theme. */
+  --s1: #00a888; --s2: #e76624; --s3: #338ced; --s4: #d28e05;
+  --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
   --warn: #d6a54a;
   --crit: #e0675e;
   --ok: #5fb37a;
@@ -72,6 +76,8 @@ html:lang(ja) {
   --accent: #23826f;
   --c1: #2a9580;
   --c2: #4a7fc1;
+  --s1: #2a9580; --s2: #f47230; --s3: #4a7fc1; --s4: #f2a600;
+  --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
   --warn: #b27a12;
   --crit: #cc4339;
   --ok: #24914f;
@@ -362,6 +368,42 @@ canvas.spark { display: block; width: 90px; height: 22px; }
 .modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
 .pin { border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; margin-top: 12px; }
 .pin .code { margin: 8px 0; word-break: break-all; }
+
+/* ---------------------------------------------------------- dashboards -- */
+.dash-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
+.dash-cell { position: relative; min-width: 0; display: flex; flex-direction: column; }
+.dash-cell.w-2 { grid-column: span 2; }
+.dash-cell.w-3 { grid-column: span 3; }
+.dash-cell.w-4 { grid-column: span 4; }
+.dash-cell.w-6 { grid-column: span 6; }
+.dash-cell > .chart-box { flex: 1; }
+/* A tile keeps its own height beside a taller chart. */
+.dash-cell.tile { align-self: start; }
+.dash-tile { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px;
+  border-left: 3px solid var(--line-2); min-width: 0; }
+.dash-tile.warn { border-left-color: var(--warn); }
+.dash-tile.crit { border-left-color: var(--crit); }
+.dash-tile .k { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dash-tile .v { font-size: 30px; font-family: var(--mono); font-variant-numeric: tabular-nums; margin-top: 4px; white-space: nowrap; }
+.dash-tile.warn .v { color: var(--warn-text); }
+.dash-tile.crit .v { color: var(--crit-text); }
+.dash-tile .sub { color: var(--faint); font-size: 12px; margin-top: 2px; min-height: 1.4em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chart-box h3 .ttl { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.range-tag { font-weight: 400; font-size: 11px; color: var(--muted); border: 1px solid var(--line-2); border-radius: 5px;
+  padding: 0 6px; white-space: nowrap; align-self: center; }
+.dash-grid.editing .dash-cell { outline: 1px dashed var(--line-2); outline-offset: 4px; border-radius: var(--radius); cursor: grab; }
+.dash-cell.dragging { opacity: .45; }
+.dash-tools { display: flex; gap: 6px; justify-content: flex-end; margin-top: 8px; }
+.dash-targets { max-height: 240px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 2px 10px; margin-top: 8px; }
+label.dash-target { display: flex; align-items: center; gap: 8px; margin: 7px 0; color: var(--text); font-size: 13px; cursor: pointer; }
+.modal select.lang-select { width: 100%; padding: 7px 8px; }
+@media (max-width: 1000px) {
+  .dash-cell.w-2 { grid-column: span 3; }
+  .dash-cell.w-4 { grid-column: span 6; }
+}
+@media (max-width: 720px) {
+  .dash-cell.w-2, .dash-cell.w-3, .dash-cell.w-4 { grid-column: span 6; }
+}
 
 /* --------------------------------------------------------------- uPlot -- */
 .u-legend { font-size: 12px; color: var(--muted); font-family: var(--sans); }

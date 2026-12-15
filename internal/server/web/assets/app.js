@@ -88,7 +88,8 @@ const fmt = {
     return `${b.toFixed(b < 10 && i > 0 ? 1 : 0)} ${u[i]}`;
   },
   rate: b => b == null ? '–' : `${fmt.bytes(b)}/s`,
-  temp: c => c == null ? '–' : `${c.toFixed(0)}°C`,
+  // ℃ (one character): the coding font draws ° full width, so "40°C" read "40 ° C".
+  temp: c => c == null ? '–' : `${c.toFixed(0)}℃`,
   watts: w => w == null ? '–' : `${w.toFixed(1)} W`,
   dur(s) {
     if (s == null || s < 0) return '–';
@@ -196,7 +197,7 @@ const prefsCompact = () => h('div', { class: 'prefs' }, langSelect(), themeButto
 themeListeners.push(() => {
   colorCache.clear(); // sparklines pick up the new palette on their next draw
   syncPrefs();
-  if (me && location.pathname.startsWith('/hosts/')) render();
+  if (me && (location.pathname.startsWith('/hosts/') || location.pathname.startsWith('/dashboards/'))) render();
 });
 
 for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
@@ -276,6 +277,9 @@ function routePage(path, ctrPath) {
   if (path === '/login') return pageAuth(false);
   if (path === '/settings') return pageSettings();
   if (path === '/alerts') return pageAlerts();
+  if (path === '/dashboards') return pageDashboards();
+  const dm = path.match(/^\/dashboards\/([0-9a-f-]{36})$/);
+  if (dm) return pageDashboard(dm[1]);
   if (path === '/docker') return pageDocker(new URLSearchParams(location.search).get('host'));
   if (ctrPath) {
     let name;
@@ -1023,7 +1027,7 @@ async function pageHost(id) {
     { key: 'mem', title: t('메모리'), yFmt: pctAxis, yRange: [0, 100], series: [{ label: t('사용률'), fill: true }] },
     { key: 'net', title: t('네트워크'), yFmt: fmt.rate, yRange: 10240, series: [{ label: t('수신'), fill: true }, { label: t('송신') }] },
     { key: 'disk', title: t('디스크 I/O'), yFmt: fmt.rate, yRange: 10240, series: [{ label: t('읽기'), fill: true }, { label: t('쓰기') }] },
-    { key: 'temp', title: t('CPU 온도'), yFmt: v => v == null ? '–' : `${v.toFixed(0)}°C`, series: [{ label: t('온도') }] },
+    { key: 'temp', title: t('CPU 온도'), yFmt: fmt.temp, series: [{ label: t('온도') }] },
   ];
   const charts = {};
   const chartGrid = h('div', { class: 'charts' });
@@ -1782,6 +1786,437 @@ async function pageContainer(id, name) {
   const close = openStream(id, { host: render, gone: () => go('/docker') },
     async () => { await seedLive(); if (range === 'live') refreshCharts(); });
   teardown = () => { close(); cleanups.forEach(fn => fn()); document.title = 'Monitoring'; };
+}
+
+// ------------------------------------------------------------- dashboards --
+// Custom dashboards: pages of widgets the user lays out. A widget is a big
+// current value (tile) or a chart (line) of one metric for one or more hosts
+// or containers. The server only stores the layout; the data comes from the
+// usual live stream, /recent and /history.
+
+const DASH_SIZES = [[2, t('작게 (1/3)')], [3, t('중간 (1/2)')], [4, t('크게 (2/3)')], [6, t('전체 너비')]];
+const DASH_MAX_TARGETS = 8; // the overlay palette has 8 colours (--s1 … --s8)
+// Each metric: label, value format, chart floor ([min, max] or the smallest
+// top of an auto scale), and for containers the format of its own unit.
+const DASH_METRICS = {
+  cpu: { label: 'CPU', fmt: fmt.pct, axis: pctAxis, range: [0, 100], ctrRange: 5 },
+  mem: { label: t('메모리'), fmt: fmt.pct, axis: pctAxis, range: [0, 100], ctrFmt: fmt.bytes, ctrRange: 1 << 20 },
+  temp: { label: t('CPU 온도'), fmt: fmt.temp, axis: fmt.temp, range: 50 },
+  power: { label: t('전력'), fmt: fmt.watts, axis: fmt.watts, range: 5 },
+  net_rx: { label: t('네트워크 수신'), fmt: fmt.rate, axis: fmt.rate, range: 10240 },
+  net_tx: { label: t('네트워크 송신'), fmt: fmt.rate, axis: fmt.rate, range: 10240 },
+  disk_r: { label: t('디스크 읽기'), fmt: fmt.rate, axis: fmt.rate, range: 10240 },
+  disk_w: { label: t('디스크 쓰기'), fmt: fmt.rate, axis: fmt.rate, range: 10240 },
+  blk_r: { label: t('디스크 읽기'), fmt: fmt.rate, axis: fmt.rate, range: 10240 },
+  blk_w: { label: t('디스크 쓰기'), fmt: fmt.rate, axis: fmt.rate, range: 10240 },
+};
+const HOST_METRICS = ['cpu', 'mem', 'temp', 'power', 'net_rx', 'net_tx', 'disk_r', 'disk_w'];
+const CTR_METRICS = ['cpu', 'mem', 'net_rx', 'net_tx', 'blk_r', 'blk_w'];
+const DASH_COLS = ['cpu', 'mem', 'temp', 'power', 'net_rx', 'net_tx', 'disk_r', 'disk_w', 'blk_r', 'blk_w'];
+
+const tKey = x => x.ctr ? `${x.host}\u0000${x.ctr}` : x.host;
+const metricFmt = (m, ctr) => (ctr && DASH_METRICS[m].ctrFmt) || DASH_METRICS[m].fmt;
+const newWidgetID = () => Math.random().toString(36).slice(2, 10) || 'w';
+
+async function pageDashboards() {
+  const gen = renderGen;
+  let list;
+  try { list = await api('GET', '/api/dashboards'); }
+  catch (e) { if (!stale(gen)) $app.append(h('div', { class: 'empty', text: e.message })); return; }
+  if (stale(gen)) return;
+  async function create() {
+    const name = prompt(t('새 대시보드 이름'), t('새 대시보드'));
+    if (!name || !name.trim()) return;
+    try { const d = await api('POST', '/api/dashboards', { name: name.trim() }); go(`/dashboards/${d.id}?edit=1`); }
+    catch (e) { alert(e.message); }
+  }
+  $app.append(h('div', { class: 'page-head' }, h('h1', { text: t('대시보드') }), h('span', { class: 'spacer' }),
+    h('button', { class: 'btn primary', text: t('새 대시보드'), onclick: create })));
+  if (!list.length) {
+    $app.append(h('div', { class: 'empty' }, h('b', { text: t('대시보드가 없습니다') }),
+      t('"새 대시보드"를 만들고, 보고 싶은 호스트·컨테이너의 지표를 숫자나 그래프로 골라 배치하세요.')));
+    return;
+  }
+  $app.append(h('div', { class: 'grid' }, list.map(d => h('a', { class: 'card dash-link', href: `/dashboards/${d.id}`, 'data-link': true },
+    h('div', { class: 'card-head' }, h('span', { class: 'name', text: d.name })),
+    h('div', { class: 'sub', text: t('위젯 {n}개', { n: d.widgets.length }) })))));
+}
+
+async function pageDashboard(id) {
+  const gen = renderGen;
+  let list, hosts;
+  try { [list, hosts] = await Promise.all([api('GET', '/api/dashboards'), api('GET', '/api/hosts')]); }
+  catch (e) { if (!stale(gen)) $app.append(h('div', { class: 'empty', text: e.message })); return; }
+  if (stale(gen)) return;
+  let dash = list.find(d => d.id === id);
+  if (!dash) { $app.append(h('div', { class: 'empty', text: t('대시보드가 없습니다') })); return; }
+  let editing = new URLSearchParams(location.search).get('edit') === '1';
+  if (editing) history.replaceState(null, '', `/dashboards/${id}`);
+
+  const hostsById = new Map(hosts.map(x => [x.id, x]));
+  let dockerById = new Map();
+  const cleanups = []; // charts of the current layout
+  const widgetsUI = []; // { w, update(), live: bool }
+
+  // ---- header
+  const title = h('h1', { text: dash.name });
+  const editBtn = h('button', { class: 'btn', onclick: () => { editing = !editing; build(); } });
+  const addBtn = h('button', { class: 'btn primary', text: t('위젯 추가'), onclick: () => openWidgetModal(null) });
+  const renameBtn = h('button', { class: 'btn', text: t('이름 변경'), onclick: rename });
+  const delBtn = h('button', { class: 'btn danger', text: t('삭제'), onclick: remove });
+  $app.append(h('div', { class: 'crumbs' }, h('a', { href: '/dashboards', 'data-link': true, text: t('← 대시보드') })),
+    h('div', { class: 'page-head' }, title, h('span', { class: 'spacer' }), addBtn, renameBtn, delBtn, editBtn));
+  const empty = h('div', { class: 'empty', hidden: true });
+  const grid = h('div', { class: 'dash-grid' });
+  $app.append(empty, grid);
+  document.title = `${dash.name} · Monitoring`;
+
+  async function save(next) {
+    try { dash = await api('PUT', `/api/dashboards/${id}`, next); }
+    catch (e) { alert(e.message); }
+    build();
+  }
+  async function rename() {
+    const name = prompt(t('새 이름'), dash.name);
+    if (!name || !name.trim()) return;
+    await save({ name: name.trim(), widgets: dash.widgets });
+    setText(title, dash.name);
+    document.title = `${dash.name} · Monitoring`;
+  }
+  async function remove() {
+    if (!confirm(t('대시보드 "{name}"를 삭제할까요?', { name: dash.name }))) return;
+    try { await api('DELETE', `/api/dashboards/${id}`); go('/dashboards'); }
+    catch (e) { alert(e.message); }
+  }
+  const setWidgets = ws => save({ name: dash.name, widgets: ws });
+  function move(i, by) {
+    const ws = [...dash.widgets], j = i + by;
+    if (j < 0 || j >= ws.length) return;
+    [ws[i], ws[j]] = [ws[j], ws[i]];
+    setWidgets(ws);
+  }
+
+  // ---- data: live buffers per target, filled from /recent and the stream
+  const bufs = new Map(); // tKey -> { ts: [...], cpu: [...], ... }
+  const newBuf = () => Object.fromEntries([['ts', []], ...DASH_COLS.map(k => [k, []])]);
+  const lastTS = new Map();
+  // While a target's history is loading, stream rows wait in pending so
+  // the (older) history is not rejected as out of order. (Not a field of
+  // the buffer: liveGap and trimWindow touch every field.)
+  const pending = new Map(); // tKey -> [[tsMs, row], ...]
+  function pushRow(key, tsMs, row, fromStream) {
+    const b = bufs.get(key);
+    if (!b) return;
+    if (fromStream && pending.has(key)) { pending.get(key).push([tsMs, row]); return; }
+    if (tsMs <= (lastTS.get(key) || 0)) return;
+    const sec = Math.round(tsMs / 1000);
+    if (b.ts.length && sec <= b.ts[b.ts.length - 1]) return;
+    lastTS.set(key, tsMs);
+    liveGap(b, sec);
+    b.ts.push(sec);
+    for (const k of DASH_COLS) b[k].push(row[k] ?? null);
+    trimWindow(b, sec);
+  }
+  const hostRow = (x, s) => ({
+    cpu: s.cpu, mem: memPct(s.mem, x?.mem_total), temp: s.temp, power: s.power,
+    net_rx: s.net_rx, net_tx: s.net_tx, disk_r: s.disk_r, disk_w: s.disk_w,
+  });
+  const ctrRow = (c, threads) => c && c.state === 'running' && !c.partial ? {
+    cpu: cpuShare(c.cpu, threads), mem: c.mem_used, net_rx: c.net_rx, net_tx: c.net_tx, blk_r: c.blk_r, blk_w: c.blk_w,
+  } : {};
+  async function seedTarget(x) {
+    const key = tKey(x);
+    try {
+      if (!x.ctr) {
+        const r = await api('GET', `/api/hosts/${x.host}/recent`);
+        const hx = hostsById.get(x.host);
+        r?.ts?.forEach((ts, i) => pushRow(key, ts, hostRow(hx, { cpu: r.cpu[i], mem: r.mem[i], temp: r.temp?.[i], power: r.power?.[i],
+          net_rx: r.net_rx?.[i], net_tx: r.net_tx?.[i], disk_r: r.disk_r?.[i], disk_w: r.disk_w?.[i] })));
+      } else {
+        const r = await api('GET', `/api/hosts/${x.host}/recent?container=${encodeURIComponent(x.ctr)}`);
+        const v = r?.containers?.[x.ctr], th = hostsById.get(x.host)?.threads;
+        r?.ts?.forEach((ts, i) => pushRow(key, ts, v && v.cpu[i] != null ? ctrRow({ state: 'running', cpu: v.cpu[i], mem_used: v.mem?.[i],
+          net_rx: v.net_rx?.[i], net_tx: v.net_tx?.[i], blk_r: v.blk_r?.[i], blk_w: v.blk_w?.[i] }, th) : {}));
+      }
+    } catch (_) { /* fills from the stream */ }
+  }
+  function liveTargets() {
+    const m = new Map();
+    for (const w of dash.widgets) if (w.type === 'line' && w.range === 'live') for (const x of w.targets) m.set(tKey(x), x);
+    return [...m.values()];
+  }
+  async function seedAll() {
+    const want = liveTargets().filter(x => !bufs.has(tKey(x)));
+    await Promise.all(want.map(async x => {
+      const key = tKey(x), b = newBuf(), waiting = [];
+      bufs.set(key, b);
+      pending.set(key, waiting);
+      await seedTarget(x);
+      if (bufs.get(key) !== b) return; // reseeded meanwhile: that run finishes it
+      pending.delete(key);
+      for (const [ts, row] of waiting) pushRow(key, ts, row);
+    }));
+  }
+
+  // currentValue is the newest reading of a metric for a target, or null.
+  function currentValue(m, x) {
+    const hx = hostsById.get(x.host);
+    if (!hx?.online) return null;
+    if (!x.ctr) return hostRow(hx, { ...hx, mem: hx.mem_used })[m] ?? null;
+    const c = dockerById.get(x.host)?.containers?.find(c => c.name === x.ctr);
+    return ctrRow(c, hx.threads)[m] ?? null;
+  }
+  const targetName = x => {
+    const hn = hostsById.get(x.host)?.name || tServer(DELETED_HOST);
+    return x.ctr ? `${x.ctr} · ${hn}` : hn;
+  };
+  const autoTitle = w => w.title || (w.targets.length === 1 ? `${targetName(w.targets[0])} · ${DASH_METRICS[w.metric].label}` : DASH_METRICS[w.metric].label);
+
+  // ---- widgets
+  function tileWidget(w) {
+    const x = w.targets[0];
+    const k = h('div', { class: 'k' }), v = h('div', { class: 'v num' }), sub = h('div', { class: 'sub' });
+    const box = h('div', { class: 'dash-tile' }, k, v, sub);
+    const f = metricFmt(w.metric, !!x.ctr);
+    return {
+      el: box,
+      update() {
+        setText(k, autoTitle(w));
+        const val = currentValue(w.metric, x), hx = hostsById.get(x.host);
+        setText(v, f(val));
+        setText(sub, !hx ? tServer(DELETED_HOST) : !hx.online ? t('오프라인 · {ago}', { ago: fmt.ago(hx.last_seen) }) : w.title ? targetName(x) : '');
+        const lv = w.metric === 'cpu' || (w.metric === 'mem' && !x.ctr) ? level(val) : w.metric === 'temp' && val != null ? (val >= 85 ? 'crit' : val >= 75 ? 'warn' : '') : '';
+        box.classList.toggle('warn', lv === 'warn');
+        box.classList.toggle('crit', lv === 'crit');
+      },
+    };
+  }
+
+  function lineWidget(w) {
+    const ctr = !!w.targets[0].ctr, def = DASH_METRICS[w.metric];
+    const many = w.targets.length > 1;
+    const series = w.targets.map((x, i) => ({ label: targetName(x), color: many ? color(`--s${i + 1}`) : undefined, fill: !many }));
+    const yFmt = metricFmt(w.metric, ctr);
+    const box = h('div', { class: 'chart' });
+    const now = h('span', { class: 'now' });
+    const head = h('h3', {}, h('span', { class: 'ttl', text: autoTitle(w) }),
+      w.range !== 'live' ? h('span', { class: 'range-tag', text: RANGES.find(r => r[0] === w.range)?.[1] || w.range }) : null, now);
+    const el = h('div', { class: 'chart-box' }, head, box);
+    const c = makeChart(box, series, ctr ? (def.ctrFmt ? fmt.bytes : def.axis) : def.axis, ctr ? def.ctrRange ?? def.range : def.range);
+    cleanups.push(() => c.destroy());
+    let hist = null, timer = null, seq = 0;
+    async function load() {
+      const my = ++seq;
+      const keys = [w.metric];
+      const tables = await Promise.all(w.targets.map(async x => {
+        try {
+          const q = x.ctr ? `&container=${encodeURIComponent(x.ctr)}` : '';
+          const d = histGaps(await api('GET', `/api/hosts/${x.host}/history?range=${w.range}${q}`), keys);
+          let vals = d[w.metric] || [];
+          if (x.ctr && w.metric === 'cpu') vals = vals.map(v => cpuShare(v, hostsById.get(x.host)?.threads));
+          return [d.ts || [], vals];
+        } catch (_) { return [[], []]; }
+      }));
+      if (my !== seq) return;
+      hist = joinTables(tables);
+      c.u.setData(hist);
+      timer = setTimeout(load, w.range === '1h' ? 30000 : 120000);
+    }
+    if (w.range !== 'live') { c.u.setData([[], ...w.targets.map(() => [])]); load(); }
+    cleanups.push(() => { seq++; clearTimeout(timer); });
+    return {
+      el,
+      live: w.range === 'live',
+      update() {
+        if (w.range === 'live') {
+          c.u.setData(joinTables(w.targets.map(x => { const b = bufs.get(tKey(x)); return b ? [b.ts, b[w.metric]] : [[], []]; })));
+        }
+        setText(now, !many && w.range === 'live' ? yFmt(currentValue(w.metric, w.targets[0])) : '');
+      },
+    };
+  }
+
+  // build lays the widgets out again (after an edit); live buffers stay.
+  function build() {
+    cleanups.splice(0).forEach(fn => fn());
+    widgetsUI.length = 0;
+    editBtn.textContent = editing ? t('편집 완료') : t('편집');
+    press(editBtn, editing);
+    for (const b of [addBtn, renameBtn, delBtn]) showEl(b, editing);
+    grid.classList.toggle('editing', editing);
+    showEl(empty, !dash.widgets.length);
+    empty.replaceChildren(h('b', { text: t('위젯이 없습니다') }),
+      editing ? t('"위젯 추가"로 숫자나 그래프를 넣으세요.') : t('"편집"을 누른 뒤 "위젯 추가"로 숫자나 그래프를 넣으세요.'));
+    grid.replaceChildren(...dash.widgets.map((w, i) => {
+      const ui = w.type === 'tile' ? tileWidget(w) : lineWidget(w);
+      widgetsUI.push(ui);
+      const cell = h('div', { class: `dash-cell w-${w.size} ${w.type}`, 'data-i': i }, ui.el);
+      if (editing) {
+        cell.draggable = true;
+        cell.append(h('div', { class: 'dash-tools' },
+          h('button', { class: 'btn small', type: 'button', text: '←', title: t('앞으로'), 'aria-label': t('앞으로'), disabled: i === 0, onclick: () => move(i, -1) }),
+          h('button', { class: 'btn small', type: 'button', text: '→', title: t('뒤로'), 'aria-label': t('뒤로'), disabled: i === dash.widgets.length - 1, onclick: () => move(i, 1) }),
+          h('button', { class: 'btn small', type: 'button', text: t('수정'), onclick: () => openWidgetModal(i) }),
+          h('button', { class: 'btn small danger', type: 'button', text: t('삭제'), onclick: () => {
+            if (confirm(t('이 위젯을 삭제할까요?'))) setWidgets(dash.widgets.filter((_, j) => j !== i));
+          } })));
+      }
+      return cell;
+    }));
+    seedAll().then(() => { if (!stale(gen)) updateAll(); });
+    reconnect();
+    updateAll();
+  }
+  function updateAll() { for (const ui of widgetsUI) ui.update(); }
+
+  // Drag to reorder (edit mode); the arrow buttons do the same by keyboard.
+  let dragFrom = null;
+  grid.addEventListener('dragstart', e => { const c = e.target.closest?.('.dash-cell'); if (c) { dragFrom = +c.dataset.i; c.classList.add('dragging'); } });
+  grid.addEventListener('dragend', e => { e.target.closest?.('.dash-cell')?.classList.remove('dragging'); });
+  grid.addEventListener('dragover', e => { if (dragFrom != null) e.preventDefault(); });
+  grid.addEventListener('drop', e => {
+    e.preventDefault();
+    const c = e.target.closest('.dash-cell');
+    const from = dragFrom; dragFrom = null;
+    if (!c || from == null || +c.dataset.i === from) return;
+    const ws = [...dash.widgets];
+    const [w] = ws.splice(from, 1);
+    ws.splice(+c.dataset.i, 0, w);
+    setWidgets(ws);
+  });
+
+  // ---- stream: the overview always, the Docker view only for containers
+  let close = null, withDocker = null;
+  function reconnect() {
+    const need = dash.widgets.some(w => w.targets.some(x => x.ctr));
+    if (close && need === withDocker) return;
+    close?.();
+    withDocker = need;
+    close = openStream(null, {
+      overview(list) {
+        for (const x of list) {
+          hostsById.set(x.id, x);
+          const key = x.id;
+          if (bufs.has(key) && x.online && x.ts) pushRow(key, x.ts, hostRow(x, { ...x, mem: x.mem_used }), true);
+        }
+        updateAll();
+      },
+      ...(need ? {
+        docker(list) {
+          dockerById = new Map(list.map(d => [d.id, d]));
+          for (const d of list) {
+            if (!d.online || !d.ts) continue;
+            for (const c of d.containers || []) {
+              const key = tKey({ host: d.id, ctr: c.name });
+              if (bufs.has(key)) pushRow(key, d.ts, ctrRow(c, d.threads), true);
+            }
+          }
+          updateAll();
+        },
+      } : {}),
+    }, async () => { lastTS.clear(); bufs.clear(); pending.clear(); await seedAll(); updateAll(); });
+  }
+
+  // ---- widget editor
+  async function openWidgetModal(index) {
+    const old = index == null ? null : dash.widgets[index];
+    const agents = [...hostsById.values()].sort((a, b) => a.name.localeCompare(b.name) || (a.id < b.id ? -1 : 1));
+    // Containers: the names each Docker host reports now, plus the ones
+    // this widget already uses (a stopped container stays pickable).
+    const ctrs = [];
+    await Promise.all(agents.filter(x => x.docker_on).map(async x => {
+      try { (await api('GET', `/api/hosts/${x.id}`)).sample?.containers?.forEach(c => ctrs.push({ host: x.id, ctr: c.name })); }
+      catch (_) { /* host gone meanwhile */ }
+    }));
+    for (const x of old?.targets || []) if (x.ctr && !ctrs.some(y => tKey(y) === tKey(x))) ctrs.push(x);
+    ctrs.sort((a, b) => a.ctr.localeCompare(b.ctr) || targetName(a).localeCompare(targetName(b)));
+
+    let type = old?.type || 'line', kind = old?.targets[0]?.ctr ? 'ctr' : 'host';
+    const picked = new Set((old?.targets || []).map(tKey));
+    const titleIn = h('input', { type: 'text', maxlength: 64, value: old?.title || '', placeholder: t('비우면 자동') });
+    const metricSel = h('select', { class: 'lang-select' });
+    const rangeSel = h('select', { class: 'lang-select' }, RANGES.map(([k, label]) => h('option', { value: k, text: label })));
+    rangeSel.value = old?.range || 'live';
+    const sizeSel = h('select', { class: 'lang-select' }, DASH_SIZES.map(([k, label]) => h('option', { value: k, text: label })));
+    const targetBox = h('div', { class: 'dash-targets' });
+    const countHint = h('div', { class: 'field-hint' });
+    const err = h('div', { class: 'error' });
+    const rangeField = h('div', {}, h('label', { text: t('기간') }), rangeSel);
+    const typeSeg = h('div', { class: 'ranges' });
+    const kindSeg = h('div', { class: 'ranges' });
+
+    function draw() {
+      typeSeg.replaceChildren(...[['line', t('그래프')], ['tile', t('숫자')]].map(([k, label]) =>
+        h('button', { type: 'button', text: label, class: type === k ? 'active' : '', 'aria-pressed': String(type === k), onclick: () => { type = k; draw(); } })));
+      kindSeg.replaceChildren(...[['host', t('호스트')], ['ctr', t('컨테이너')]].map(([k, label]) =>
+        h('button', { type: 'button', text: label, class: kind === k ? 'active' : '', 'aria-pressed': String(kind === k), disabled: k === 'ctr' && !ctrs.length,
+          onclick: () => { if (kind !== k) { kind = k; picked.clear(); } draw(); } })));
+      const keys = kind === 'ctr' ? CTR_METRICS : HOST_METRICS;
+      const cur = keys.includes(metricSel.value) ? metricSel.value : keys.includes(old?.metric) ? old.metric : keys[0];
+      metricSel.replaceChildren(...keys.map(k => h('option', { value: k, text: DASH_METRICS[k].label })));
+      metricSel.value = cur;
+      showEl(rangeField, type === 'line');
+      if (type === 'tile' && picked.size > 1) { const first = [...picked][0]; picked.clear(); picked.add(first); }
+      const items = kind === 'ctr' ? ctrs : agents.map(x => ({ host: x.id }));
+      targetBox.replaceChildren(...items.map(x => {
+        const key = tKey(x);
+        const input = h('input', { type: type === 'tile' ? 'radio' : 'checkbox', name: 'dash-target', checked: picked.has(key),
+          onchange: () => {
+            if (type === 'tile') picked.clear();
+            if (input.checked) picked.add(key); else picked.delete(key);
+            draw();
+          } });
+        const hx = hostsById.get(x.host);
+        return h('label', { class: 'dash-target' }, input, h('span', { class: `status ${hx?.online ? 'on' : ''}` }), h('span', { text: targetName(x) }));
+      }));
+      if (!items.length) targetBox.append(h('div', { class: 'muted', text: t('고를 수 있는 대상이 없습니다') }));
+      setText(countHint, type === 'line' ? t('{n}개 선택 (최대 {max}개, 둘 이상이면 한 그래프에 겹쳐 그립니다)', { n: picked.size, max: DASH_MAX_TARGETS }) : '');
+      countHint.classList.toggle('crit', type === 'line' && picked.size > DASH_MAX_TARGETS);
+    }
+    sizeSel.value = String(old?.size || 3);
+    draw();
+    if (!old) sizeSel.value = '3';
+
+    const form = h('form', {
+      class: 'modal',
+      onsubmit(e) {
+        e.preventDefault();
+        const all = kind === 'ctr' ? ctrs : agents.map(x => ({ host: x.id }));
+        const targets = all.filter(x => picked.has(tKey(x))).map(x => x.ctr ? { host: x.host, ctr: x.ctr } : { host: x.host });
+        if (!targets.length) { err.textContent = t('대상을 하나 이상 고르세요'); return; }
+        if (type === 'line' && targets.length > DASH_MAX_TARGETS) { err.textContent = t('한 그래프의 대상은 최대 {n}개입니다', { n: DASH_MAX_TARGETS }); return; }
+        const w = { id: old?.id || newWidgetID(), type, title: titleIn.value.trim(), metric: metricSel.value,
+          range: type === 'line' ? rangeSel.value : '', size: +sizeSel.value, targets };
+        const ws = [...dash.widgets];
+        if (old) ws[index] = w; else ws.push(w);
+        closeModal();
+        setWidgets(ws);
+      },
+    },
+      h('h1', { text: old ? t('위젯 수정') : t('위젯 추가') }),
+      h('label', { text: t('형태') }), typeSeg,
+      h('label', { text: t('대상') }), kindSeg, targetBox, countHint,
+      h('label', { text: t('지표') }), metricSel,
+      rangeField,
+      h('label', { text: t('크기') }), sizeSel,
+      h('label', { text: t('제목 (선택)') }), titleIn,
+      err,
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn', type: 'button', text: t('취소'), onclick: closeModal }),
+        h('button', { class: 'btn primary', type: 'submit', text: t('저장') })));
+    showModal(form);
+  }
+
+  build();
+  teardown = () => { close?.(); cleanups.splice(0).forEach(fn => fn()); document.title = 'Monitoring'; };
+}
+
+// joinTables aligns [ts, values] tables of several targets on one time
+// axis for uPlot: a target without a point at a time gets undefined there
+// (skipped, the line goes on); its own nulls stay gaps.
+function joinTables(tables) {
+  if (tables.length === 1) return [tables[0][0], tables[0][1]];
+  return uPlot.join(tables, tables.map(() => 1));
 }
 
 // ----------------------------------------------------------------- alerts --
