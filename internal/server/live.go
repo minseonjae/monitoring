@@ -38,6 +38,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no") // nginx: do not buffer the stream
 	w.WriteHeader(http.StatusOK)
+	// Come back after 1 s, not the browser's own 3 to 5: a restart of the
+	// server is then over before the page calls the connection lost.
+	fmt.Fprint(w, "retry: 1000\n\n")
 
 	s.state.viewers.Add(1)
 	defer s.state.viewers.Add(-1)
@@ -150,7 +153,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// liveResend: an unchanged frame is sent again after this long.
+// liveResend: an unchanged frame is sent again after this long. The page
+// takes a longer silence for a lost server (SILENCE_MAX in app.js).
 const liveResend = 15 * time.Second
 
 // liveFrameTTL: how long a marshalled live payload is reused. Every open

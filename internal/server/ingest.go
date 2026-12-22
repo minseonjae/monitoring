@@ -398,11 +398,13 @@ func sanitizeSample(s *proto.Sample) {
 	for i := range s.Disks {
 		d := &s.Disks[i]
 		d.Mount, d.Device, d.FS = text(d.Mount, 255), text(d.Device, 255), text(d.FS, 64)
+		d.Problem, d.Note = text(d.Problem, 64), text(d.Note, 64)
 	}
 	s.Smart = capLen(s.Smart, maxItems)
 	for i := range s.Smart {
 		d := &s.Smart[i]
 		d.Device, d.Model, d.Protocol = text(d.Device, 128), text(d.Model, 128), text(d.Protocol, 16)
+		d.Problem, d.Note = text(d.Problem, 64), text(d.Note, 64)
 		if d.TempC != nil && badTemp(*d.TempC) {
 			d.TempC = nil
 		}

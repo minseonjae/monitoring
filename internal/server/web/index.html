@@ -11,6 +11,7 @@
 <script src="/assets/i18n.js"></script>
 </head>
 <body>
+<div class="top">
 <header class="topbar" id="topbar" hidden>
   <a class="brand" href="/" data-link>Monitoring</a>
   <nav>
@@ -30,6 +31,8 @@
   <span class="live" id="live" data-i18n-title="실시간 연결 상태" title="실시간 연결 상태"><span class="live-dot"></span><span id="live-text">연결 중</span></span>
   <span id="prefs"></span>
 </header>
+<div class="stale-bar" id="stale" role="status" hidden></div>
+</div>
 <main id="app"></main>
 <script src="/assets/vendor/uPlot.iife.min.js"></script>
 <script src="/assets/app.js"></script>

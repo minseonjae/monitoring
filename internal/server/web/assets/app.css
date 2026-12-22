@@ -1,6 +1,13 @@
-@font-face { font-family: "NanumGothicCoding"; font-weight: 400; font-style: normal; font-display: swap;
+/* The text font is NanumGothicCoding, except for ↓ ↑ ← → · – — and °: it draws
+   them as hairlines in full-width boxes (arrows look like "|", "85°C" like
+   "85 ° C"). The unicode-range leaves them to the next font in the list. The
+   family has a name of its own, or an installed NanumGothicCoding would be
+   asked for them after all. */
+@font-face { font-family: "MonText"; font-weight: 400; font-style: normal; font-display: swap;
+  unicode-range: U+0-AF, U+B1-B6, U+B8-2012, U+2015-218F, U+2194-10FFFF;
   src: url("/assets/fonts/NanumGothicCoding.woff2") format("woff2"); }
-@font-face { font-family: "NanumGothicCoding"; font-weight: 700; font-style: normal; font-display: swap;
+@font-face { font-family: "MonText"; font-weight: 700; font-style: normal; font-display: swap;
+  unicode-range: U+0-AF, U+B1-B6, U+B8-2012, U+2015-218F, U+2194-10FFFF;
   src: url("/assets/fonts/NanumGothicCoding-Bold.woff2") format("woff2"); }
 
 /* Japanese: NanumGothicCoding has Hangul and Latin but no kana, and the
@@ -52,12 +59,11 @@
   color-scheme: dark;
   --radius: 10px;
   /* One font everywhere: NanumGothicCoding is monospaced, so numbers line up too. */
-  --mono: "NanumGothicCoding", monospace;
-  --sans: "NanumGothicCoding", monospace;
+  --mono: "MonText", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --sans: var(--mono);
 }
 html:lang(ja) {
-  --mono: "MonJP", "NanumGothicCoding", monospace;
-  --sans: "MonJP", "NanumGothicCoding", monospace;
+  --mono: "MonJP", "MonText", Menlo, Consolas, "DejaVu Sans Mono", monospace;
 }
 
 /* Light theme: same layout, paper-like surfaces. Accent and status colours are
@@ -117,8 +123,8 @@ button, input, select { font: inherit; color: inherit; }
 
 /* ------------------------------------------------------------- top bar -- */
 .topbar { display: flex; align-items: center; gap: 28px; height: 52px; padding: 0 24px;
-  border-bottom: 1px solid var(--line); background: var(--topbar-bg); backdrop-filter: blur(8px);
-  position: sticky; top: 0; z-index: 10; }
+  border-bottom: 1px solid var(--line); background: var(--topbar-bg); backdrop-filter: blur(8px); }
+.top { position: sticky; top: 0; z-index: 10; }
 .brand { font-weight: 700; letter-spacing: .01em; display: flex; align-items: center; gap: 8px; }
 .brand::before { content: ""; width: 10px; height: 10px; border-radius: 3px; background: var(--accent);
   box-shadow: 0 0 0 3px rgba(95,179,161,.18); }
@@ -133,7 +139,7 @@ button, input, select { font: inherit; color: inherit; }
 .topbar nav a { color: var(--muted); padding: 6px 12px; border-radius: 7px; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
 .topbar nav a:hover { color: var(--text); background: var(--panel-2); }
 .topbar nav a.active { color: var(--text); background: var(--panel-3); }
-.badge { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--crit); color: #fff;
+.badge { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--crit); color: var(--on-accent);
   font-size: 11px; line-height: 18px; text-align: center; font-weight: 700; }
 /* language & theme */
 .prefs { display: flex; align-items: center; gap: 6px; }
@@ -150,8 +156,13 @@ button, input, select { font: inherit; color: inherit; }
 .live { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--faint); white-space: nowrap; }
 .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
 .live.on { color: var(--muted); }
-.live.on .live-dot { background: var(--ok); animation: pulse 2s infinite; }
-@keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(95,179,122,.5); } 70% { box-shadow: 0 0 0 6px rgba(95,179,122,0); } 100% { box-shadow: 0 0 0 0 rgba(95,179,122,0); } }
+/* No pulse: an endless animation repaints the page 60 times a second for as
+   long as the dashboard is open. */
+.live.on .live-dot { background: var(--ok); box-shadow: 0 0 0 3px rgba(95,179,122,.2); }
+.stale-bar { padding: 9px 24px; background: var(--warn); color: #14100a; font-weight: 700; text-align: center; }
+/* Old numbers must not look current. Grey, not faded: they stay readable. */
+.is-stale #app { filter: grayscale(1); }
+.is-stale .status.on { background: var(--faint); }
 
 main { padding: 24px; max-width: 1600px; margin: 0 auto; }
 h1 { font-size: 21px; font-weight: 700; margin: 0; letter-spacing: -.01em; }
@@ -205,11 +216,16 @@ label { display: block; margin: 12px 0 4px; color: var(--muted); font-size: 13px
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px 14px;
   display: block; transition: border-color .15s, transform .15s; }
 a.card:hover { border-color: var(--line-2); background: var(--card-hover); }
-.card.offline { opacity: .55; }
+/* Offline: the red dot, the alert and "since when" say it. Fading the card made
+   the one host that needs attention the hardest to read. The disk bar is the
+   last known value, so it turns grey. */
+.card.offline .bar > i { background: var(--faint); }
+.card.offline .note { color: var(--text); }
 .card-head { display: flex; align-items: center; gap: 8px; }
 .card-head .name { font-weight: 700; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .status { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--crit); flex: none; }
 .status.on { background: var(--ok); }
+.status.idle { background: var(--faint); }
 .card .sub { color: var(--faint); font-size: 12px; margin: 3px 0 12px 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card-spark { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
 .card-spark > div { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px 4px; }
@@ -289,7 +305,8 @@ a.card:hover { border-color: var(--line-2); background: var(--card-hover); }
 .core-kind { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 6px;
   font-size: 12px; font-weight: 700; background: rgba(95,179,161,.16); color: var(--c1-text); }
 .core-kind.kind-E { background: rgba(122,162,214,.16); color: var(--c2-text); }
-.two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); gap: 0 16px; }
+/* 560px: narrower, the disk table loses its usage column to scrolling. */
+.two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(560px, 100%), 1fr)); gap: 0 16px; }
 
 /* Sensors: name and value side by side in columns, not at the two ends of
    a full-width row. */
@@ -326,14 +343,17 @@ tr.clickable:hover td { background: var(--panel-2); }
 .state-running { color: var(--ok-text); }
 .state-other { color: var(--faint); }
 .ellipsis { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+/* A column that takes the room the others leave and is cut short when there is
+   little, so the numbers after it stay in view. The title has the full text. */
+td.fit { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
+td.mount { white-space: normal; min-width: 180px; } /* may carry the state of a NAS volume */
 td.spark-cell { padding: 2px 4px; width: 96px; }
 canvas.spark { display: block; width: 90px; height: 22px; }
 .ctr-table td a:hover { text-decoration: underline; }
 .kind { display: inline-block; font-size: 11px; border-radius: 5px; padding: 1px 7px; background: var(--panel-3); color: var(--text); }
-.kind.cpu, .kind.mem { background: rgba(214,165,74,.15); color: var(--warn-text); }
-.kind.temp, .kind.offline, .kind.smart { background: rgba(224,103,94,.14); color: var(--crit-text); }
+.kind.cpu, .kind.mem, .kind.container { background: rgba(214,165,74,.15); color: var(--warn-text); }
+.kind.temp, .kind.offline, .kind.smart, .kind.volume { background: rgba(224,103,94,.14); color: var(--crit-text); }
 .kind.disk { background: rgba(122,162,214,.15); color: var(--c2-text); }
-.kind.container { background: rgba(95,179,161,.14); color: var(--c1-text); }
 
 /* -------------------------------------------------------------- alerts -- */
 .rules { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 4px 16px; }
@@ -341,6 +361,7 @@ canvas.spark { display: block; width: 90px; height: 22px; }
 .rules input[type=number] { width: 100%; }
 .check { display: flex; align-items: center; gap: 8px; margin: 14px 0 4px; color: var(--text); }
 .row-actions { display: flex; gap: 8px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+.alert-table td:nth-child(3) { white-space: normal; min-width: 220px; } /* what happened: wraps before the times leave the window */
 .hint { color: var(--faint); font-size: 13px; margin: -4px 0 8px; }
 
 /* ------------------------------------------------------------ settings -- */
@@ -374,9 +395,13 @@ canvas.spark { display: block; width: 90px; height: 22px; }
   width: min(660px, 100%); box-shadow: 0 24px 70px var(--shadow); }
 .modal h1 { margin-bottom: 12px; }
 .modal .ranges { flex-wrap: wrap; }
+.modal .ranges button { white-space: normal; text-align: left; }
 .code { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; font-family: var(--mono);
-  font-size: 12.5px; word-break: break-all; user-select: all; margin: 8px 0; }
-.modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+  font-size: 12.5px; word-break: break-all; white-space: pre-wrap; user-select: all; margin: 8px 0; } /* pre-wrap: a checksum line needs its two spaces when copied by hand */
+.copy-field { position: fixed; top: 0; left: -9999px; font-size: 16px; } /* iOS zooms in on smaller fields */
+.copy-msg { flex: 1 1 200px; font-size: 13px; }
+.copy-msg:empty { display: none; }
+.modal .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: flex-end; margin-top: 16px; }
 .pin { border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; margin-top: 12px; }
 .pin .code { margin: 8px 0; word-break: break-all; }
 
@@ -400,6 +425,7 @@ canvas.spark { display: block; width: 90px; height: 22px; }
 .dash-tile.crit .v { color: var(--crit-text); }
 .dash-tile .sub { color: var(--faint); font-size: 12px; margin-top: 2px; min-height: 1.4em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chart-box h3 .ttl { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chart-box h3 .of { min-width: 0; font-weight: 400; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; align-self: center; }
 .range-tag { font-weight: 400; font-size: 11px; color: var(--muted); border: 1px solid var(--line-2); border-radius: 5px;
   padding: 0 6px; white-space: nowrap; align-self: center; }
 .dash-grid.editing .dash-cell { outline: 1px dashed var(--line-2); outline-offset: 4px; border-radius: var(--radius); cursor: grab; }
@@ -421,9 +447,43 @@ label.dash-target { display: flex; align-items: center; gap: 8px; margin: 7px 0;
 }
 
 /* --------------------------------------------------------------- uPlot -- */
+/* The legend is a table: without the resets it gets our table's cell lines. */
 .u-legend { font-size: 12px; color: var(--muted); font-family: var(--sans); }
+.u-legend th, .u-legend td { border: 0; padding: 2px 3px; font-size: 12px; }
+.u-legend tr { margin-right: 10px; }
 .u-legend .u-marker { border-radius: 2px; }
+/* Values show only while the pointer is on the chart (.pointing), in room that
+   is always kept, so nothing moves. The time replaces the current value at the
+   right of the title row. */
+.u-legend .u-value { min-width: 64px; text-align: left; }
+.chart-box:not(.pointing) .u-legend .u-value, .chart-box:not(.pointing) .u-legend th::after { visibility: hidden; }
+.chart-box { position: relative; }
+.u-legend tr:first-child { position: absolute; top: 11px; right: 12px; margin: 0; padding-left: 12px; background: var(--panel); visibility: hidden; white-space: nowrap; }
+.u-legend tr:first-child th { display: none; }
+.pointing .u-legend tr:first-child { visibility: visible; }
+/* One line needs no legend: the title names it. Its value stands beside the time. */
+.one-line .u-legend { position: absolute; top: 11px; right: 12px; width: auto; padding-left: 12px; background: var(--panel); visibility: hidden; white-space: nowrap; }
+.one-line .u-legend tr { position: static; padding: 0; margin: 0; }
+.one-line .u-legend th { display: none; }
+.one-line .u-legend .u-value { min-width: 0; padding-left: 10px; }
+.one-line.pointing .u-legend { visibility: visible; }
 .u-select { background: var(--select); }
+
+/* ------------------------------------------------------ narrow windows -- */
+@media (max-width: 1180px) { .hide-lg { display: none; } }
+@media (max-width: 970px) { .hide-lg, .hide-md { display: none; } }
+@media (max-width: 820px) { .ctr-table .blk { display: none; } }
+@media (max-width: 800px) {
+  /* An alert reads top to bottom: host and kind, what happened, when. */
+  .alert-table thead { display: none; }
+  .alert-table tr { display: grid; grid-template-columns: 1fr auto; gap: 3px 10px; padding: 10px 4px; border-bottom: 1px solid var(--line); }
+  .alert-table tbody tr:last-child { border-bottom: 0; }
+  .alert-table td { border: 0; padding: 0; white-space: normal; min-width: 0; }
+  .alert-table td:nth-child(1) { font-weight: 700; }
+  .alert-table td:nth-child(3) { grid-column: 1 / -1; }
+  .alert-table td:nth-child(2), .alert-table td:nth-child(5) { justify-self: end; }
+  .alert-table td:nth-child(n+4) { color: var(--muted); font-size: 12px; }
+}
 
 /* -------------------------------------------------------------- mobile -- */
 @media (max-width: 720px) {
@@ -439,4 +499,14 @@ label.dash-target { display: flex; align-items: center; gap: 8px; margin: 7px 0;
   .stats { grid-template-columns: repeat(2, 1fr); }
   .stat .v { font-size: 18px; }
   .summary { grid-template-columns: repeat(2, 1fr); }
+  .stale-bar { padding: 9px 14px; }
+  .hide-lg, .hide-md, .hide-sm { display: none; }
+  td.mount { min-width: 0; overflow-wrap: anywhere; }
+  td.model { max-width: none; min-width: 110px; white-space: normal; }
+  .ctr-table td:first-child { white-space: normal; overflow-wrap: anywhere; }
+  .rules { grid-template-columns: 1fr 1fr; }
 }
+/* Language and theme are in the settings too; here they would cost a phone
+   a second row of the top bar. */
+@media (max-width: 500px) { .topbar .prefs { display: none; } }
+@media (max-width: 400px) { .topbar { column-gap: 8px; } .topbar nav a { padding: 6px 5px; } }

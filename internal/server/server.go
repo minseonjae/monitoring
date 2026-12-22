@@ -365,7 +365,9 @@ func (s *Server) writeDisks(ctx context.Context, now time.Time) {
 	var args []any
 	for id, disks := range s.state.SnapshotDisks(now) {
 		for _, d := range disks {
-			args = append(args, id, d.Mount, cur, d.Used, d.Total)
+			if d.Total > 0 { // a crashed NAS volume may have no size
+				args = append(args, id, d.Mount, cur, d.Used, d.Total)
+			}
 		}
 	}
 	if len(args) == 0 {

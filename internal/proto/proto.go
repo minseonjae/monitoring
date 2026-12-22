@@ -145,6 +145,13 @@ type DiskUsage struct {
 	FS     string `json:"fs"`
 	Total  uint64 `json:"total"`
 	Used   uint64 `json:"used"`
+
+	// NAS volumes only; agents leave both empty. Problem says what is wrong
+	// with the volume itself (not how full it is) and raises an alert. Note
+	// is a state worth showing that is no failure: maintenance that is
+	// running, or a word this server does not know.
+	Problem string `json:"problem,omitempty"`
+	Note    string `json:"note,omitempty"`
 }
 
 type Smart struct {
@@ -159,6 +166,12 @@ type Smart struct {
 	Pending     *int64   `json:"pending,omitempty"`      // ATA attr 197
 	MediaErrors *int64   `json:"media_errors,omitempty"` // NVMe
 	Standby     bool     `json:"standby,omitempty"`      // asleep: not woken to read
+
+	// NAS drives only, as in DiskUsage: what the NAS says about the drive. A
+	// drive with a Problem is not Healthy; one that is not Healthy without a
+	// Problem failed S.M.A.R.T.
+	Problem string `json:"problem,omitempty"`
+	Note    string `json:"note,omitempty"`
 }
 
 type GPU struct {

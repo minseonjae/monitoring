@@ -70,7 +70,7 @@ func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"volumes": []any{map[string]any{"id": "volume_1", "vol_path": "/volume1", "fs_type": "btrfs", "status": "normal",
 				"size": map[string]string{"total": "1000000000000", "used": "250000000000"}}},
 			"disks": []any{
-				map[string]any{"id": "sata1", "name": "Drive 1", "vendor": "WDC", "model": "WD40EFRX", "diskType": "SATA", "status": "normal", "smart_status": "normal", "temp": 35},
+				map[string]any{"id": "sata1", "name": "Drive\x1b 1", "vendor": "WDC", "model": "WD40EFRX", "diskType": "SATA", "status": "normal", "smart_status": "normal", "temp": 35},
 				map[string]any{"id": "sata2", "name": "Drive 2", "vendor": "WDC", "model": "WD40EFRX", "diskType": "SATA", "status": "crashed", "temp": 38},
 			}})
 	case "SYNO.Core.System.Utilization":
@@ -178,8 +178,10 @@ func TestSynology(t *testing.T) {
 	if len(d.Disks) != 1 || d.Disks[0].Mount != "/volume1" || d.Disks[0].Used != 250000000000 {
 		t.Errorf("volumes: %+v", d.Disks)
 	}
-	if h := d.Smart; len(h) != 2 || !*h[0].Healthy || *h[1].Healthy {
+	if h := d.Smart; len(h) != 2 || !*h[0].Healthy || *h[1].Healthy || h[1].Problem != "고장" {
 		t.Errorf("disk health: %+v", h)
+	} else if h[0].Device != "Drive 1" { // control characters are dropped, as in agent samples
+		t.Errorf("drive name: %q", h[0].Device)
 	}
 	dsm.mu.Lock()
 	logins, leaked := dsm.logins, dsm.leaked

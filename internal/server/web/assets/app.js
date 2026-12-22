@@ -6,9 +6,27 @@ const $app = document.getElementById('app');
 const $topbar = document.getElementById('topbar');
 const $live = document.getElementById('live');
 const $liveText = document.getElementById('live-text');
+// While the server is unreachable the page keeps its last numbers. The bar
+// says so: without it a dead server looks like a healthy one.
+const $stale = document.getElementById('stale');
+let lastData = 0, staleTimer = null;
 function setLive(on) {
   $live.classList.toggle('on', on);
   $liveText.textContent = on ? t('실시간') : t('연결 끊김');
+  if (on) hideStale();
+  else staleTimer ||= setTimeout(showStale, 5000); // a short hiccup says nothing
+}
+function showStale() {
+  $stale.textContent = lastData
+    ? t('서버와 연결이 끊겼습니다. 화면의 값은 {time}에 멈춰 있습니다. 다시 연결하는 중…', { time: legendTime(lastData / 1000) }) // with the date: it may be yesterday's
+    : t('서버에 연결하지 못하고 있습니다. 다시 연결하는 중…');
+  $stale.hidden = false;
+  document.body.classList.toggle('is-stale', lastData > 0);
+}
+function hideStale() {
+  clearTimeout(staleTimer); staleTimer = null;
+  $stale.hidden = true;
+  document.body.classList.remove('is-stale');
 }
 
 // ---------------------------------------------------------------- helpers --
@@ -27,6 +45,14 @@ function h(tag, attrs, ...kids) {
     el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
   return el;
+}
+
+// labelFor is a <label> tied to its input: a click on it focuses the input,
+// and screen readers can name the input.
+let fieldSeq = 0;
+function labelFor(input, text) {
+  input.id ||= `field-${++fieldSeq}`;
+  return h('label', { for: input.id, text });
 }
 
 const setText = (el, t) => { if (el.textContent !== t) el.textContent = t; };
@@ -61,8 +87,8 @@ function syncRows(tbody, rows) {
   tableRows.set(tbody, next);
 }
 
-async function api(method, path, body) {
-  const opt = { method, headers: {} };
+async function api(method, path, body, signal) {
+  const opt = { method, headers: {}, signal };
   if (body !== undefined) {
     opt.headers['Content-Type'] = 'application/json';
     opt.body = JSON.stringify(body);
@@ -232,15 +258,24 @@ async function render() {
   const gen = ++renderGen;
   if (teardown) { teardown(); teardown = null; }
   $live.hidden = true; // shown again by openStream
+  hideStale(); lastData = 0;
   closeModal();
   $app.replaceChildren();
   prefWidgets.length = TOPBAR_WIDGETS;
   const path = location.pathname;
 
-  let st;
-  try { st = await api('GET', '/api/auth/state'); }
-  catch (e) { if (!stale(gen)) $app.append(h('div', { class: 'empty', text: t('서버에 연결할 수 없습니다: {e}', { e: e.message }) })); return; }
-  if (stale(gen)) return;
+  // A page opened while the server is away waits for it.
+  let st = null;
+  while (!st) {
+    try { st = await api('GET', '/api/auth/state', undefined, AbortSignal.timeout?.(10000)); }
+    catch (e) {
+      if (stale(gen)) return;
+      $app.replaceChildren(h('div', { class: 'empty', text: t('서버에 연결할 수 없습니다: {e}', { e: e.message }) }));
+      await new Promise(r => setTimeout(r, 3000));
+    }
+    if (stale(gen)) return;
+  }
+  $app.replaceChildren();
   me = st.username || null;
 
   if (st.setup_required && path !== '/setup') return go('/setup', true);
@@ -295,6 +330,11 @@ function routePage(path, ctrPath) {
 
 const HIDDEN_GRACE = 30000; // ms a tab may stay hidden before its stream is closed
 const RETRY_MIN = 2000, RETRY_MAX = 30000;
+// The server sends something at least every 15 s (liveResend). A stream that
+// stays silent for longer, or an attempt to open one, has lost its server
+// without a goodbye (power or network gone), which the browser itself notices
+// only minutes later.
+const SILENCE_MAX = 25000;
 
 // openStream keeps the page's live stream and returns a function that closes
 // it for good. While any stream is open every agent and NAS samples at 1 s,
@@ -318,26 +358,36 @@ function openStream(hostId, handlers, reseed) {
     badge: x => setAlertBadge(x.alerts),
   };
   let es = null, closed = false, paused = false, retry = null, hideTimer = null, delay = RETRY_MIN;
+  let heard = 0; // last sign of life: data, a new connection, or a refused one
+  const watchdog = setInterval(() => {
+    if (!es || Date.now() - heard < SILENCE_MAX) return;
+    es.close(); es = null;
+    setLive(false); showStale(); // waited long enough already
+    schedule();
+  }, 5000);
 
   function connect() {
     if (closed || paused || es) return;
     const src = es = new EventSource(url);
+    heard = Date.now();
     $live.hidden = false;
     setLive(false);
     $liveText.textContent = t('연결 중');
     for (const [ev, fn] of Object.entries(handlers)) {
-      src.addEventListener(ev, e => fn(JSON.parse(e.data)));
+      src.addEventListener(ev, e => { heard = lastData = Date.now(); fn(JSON.parse(e.data)); });
     }
     src.addEventListener('logout', () => { stop(); go('/login'); });
     // After the browser reconnected by itself (e.g. a server restart), refill
     // what was missed, as resume() does before a reopened stream.
     let dropped = false;
     src.onopen = () => {
+      heard = Date.now();
       delay = RETRY_MIN; setLive(true);
       if (dropped) { dropped = false; Promise.resolve(reseed?.()).catch(() => {}); }
     };
     src.onerror = async () => {
       if (es !== src) return;
+      heard = Date.now();
       dropped = true;
       setLive(false);
       if (src.readyState === EventSource.CLOSED) { es = null; schedule(); return; }
@@ -366,11 +416,13 @@ function openStream(hostId, handlers, reseed) {
   }
   // probe: false = navigated away (signed out, host deleted), true = go on.
   async function probe() {
-    const st = await api('GET', '/api/auth/state'); // throws while unreachable
+    // A machine without power refuses nothing, it just never answers.
+    const signal = AbortSignal.timeout?.(10000);
+    const st = await api('GET', '/api/auth/state', undefined, signal); // throws while unreachable
     if (closed) return false;
     if (!st.username) { stop(); go('/login'); return false; }
     if (hostId) {
-      const res = await fetch(`/api/hosts/${hostId}`);
+      const res = await fetch(`/api/hosts/${hostId}`, { signal });
       if (closed) return false;
       if (res.status === 404) { handlers.gone?.({ id: hostId }); return false; }
       if (!res.ok) throw new Error(String(res.status));
@@ -380,8 +432,10 @@ function openStream(hostId, handlers, reseed) {
   async function resume() {
     if (closed || paused || es) return;
     $live.hidden = false;
+    setLive(false); // starts the bar's clock: a silent server answers nothing below
     $liveText.textContent = t('연결 중');
-    try { await reseed?.(); } catch (_) { /* live data fills in anyway */ }
+    // Live data fills in anyway, so this is not worth a long wait.
+    await Promise.race([Promise.resolve(reseed?.()).catch(() => {}), new Promise(r => setTimeout(r, 10000))]);
     connect();
   }
 
@@ -391,6 +445,7 @@ function openStream(hostId, handlers, reseed) {
     clearTimeout(retry); retry = null;
     if (es) { es.close(); es = null; }
     setLive(false);
+    hideStale();
   }
   function onVisibility() {
     if (document.hidden) {
@@ -402,7 +457,7 @@ function openStream(hostId, handlers, reseed) {
   }
   function stop() {
     closed = true;
-    clearTimeout(retry); clearTimeout(hideTimer);
+    clearTimeout(retry); clearTimeout(hideTimer); clearInterval(watchdog);
     document.removeEventListener('visibilitychange', onVisibility);
     if (es) { es.close(); es = null; }
   }
@@ -448,9 +503,9 @@ function pageAuth(setup) {
   },
     h('h1', { text: setup ? t('관리자 계정 만들기') : t('로그인') }),
     setup ? h('p', { class: 'muted', text: t('처음 실행했습니다. 대시보드에 로그인할 계정을 만드세요.') }) : null,
-    h('label', { text: t('아이디') }), user,
-    h('label', { text: setup ? t('비밀번호 (10자 이상)') : t('비밀번호') }), pass,
-    setup ? [h('label', { text: t('비밀번호 확인') }), pass2] : null,
+    labelFor(user, t('아이디')), user,
+    labelFor(pass, setup ? t('비밀번호 (10자 이상)') : t('비밀번호')), pass,
+    setup ? [labelFor(pass2, t('비밀번호 확인')), pass2] : null,
     btn, err,
   );
   $app.append(form, h('div', { class: 'auth-prefs' }, prefsCompact()));
@@ -676,6 +731,26 @@ function modalKeys(e) {
   }
 }
 
+// copyText puts text on the clipboard. The dashboard is plain http by design
+// and browsers offer navigator.clipboard only on https and localhost, so
+// elsewhere the text is copied from a temporary field.
+async function copyText(text) {
+  if (navigator.clipboard) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* denied: try the field */ }
+  }
+  const back = document.activeElement;
+  const field = h('textarea', { class: 'copy-field', readonly: true, 'aria-hidden': 'true' });
+  field.value = text;
+  (modalEl || document.body).append(field);
+  field.select();
+  field.setSelectionRange(0, text.length); // iOS
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) { /* not supported */ }
+  field.remove();
+  back?.focus?.({ preventScroll: true });
+  return ok;
+}
+
 async function openEnrollModal() {
   let tok;
   try { tok = await api('POST', '/api/enroll-tokens'); }
@@ -703,6 +778,19 @@ async function openEnrollModal() {
   const available = new Set(tok.downloads || []);
   const cmd = h('div', { class: 'code' });
   const note = h('p', { class: 'faint' });
+  const copyMsg = h('span', { class: 'copy-msg', role: 'status' });
+  let copyTimer = null;
+  const copyBtn = h('button', {
+    class: 'btn primary', type: 'button', text: t('명령 복사'),
+    async onclick() {
+      const ok = await copyText(cmd.textContent);
+      copyMsg.className = `copy-msg ${ok ? 'ok' : 'crit'}`;
+      copyMsg.textContent = ok ? t('✓ 복사했습니다') : t('복사하지 못했습니다. 위 명령을 직접 선택해 복사하세요.');
+      if (!ok) getSelection()?.selectAllChildren(cmd);
+      clearTimeout(copyTimer);
+      if (ok) copyTimer = setTimeout(() => { copyMsg.textContent = ''; }, 3000);
+    },
+  });
   let file = targets[0][0];
   const tabs = targets.map(([f, label]) => h('button', {
     type: 'button', text: label, onclick: () => { file = f; draw(); },
@@ -749,8 +837,9 @@ async function openEnrollModal() {
         t('로 접속합니다. 이 포트는 대상 머신에서 열려 있어야 합니다.')),
       status,
       h('div', { class: 'actions' },
-        h('button', { class: 'btn', text: t('명령 복사'), onclick: () => navigator.clipboard?.writeText(cmd.textContent) }),
-        h('button', { class: 'btn primary', text: t('닫기'), onclick: closeModal })),
+        copyMsg,
+        h('button', { class: 'btn', type: 'button', text: t('닫기'), onclick: closeModal }),
+        copyBtn),
     ));
   onOverviewUpdate = watchNewHost; // after showModal, which resets it
 }
@@ -806,9 +895,9 @@ async function openNASModal(hostId) {
   },
     h('h1', { text: hostId ? t('NAS 연결 수정') : t('Synology NAS 추가') }),
     h('p', { class: 'muted', text: t('NAS에는 아무것도 설치하지 않습니다. 서버가 DSM API로 10초마다(보는 중에는 1초마다) 상태를 읽습니다.') }),
-    h('label', { text: t('DSM 주소') }), url, httpWarn,
-    h('label', { text: t('DSM 계정 (administrators 그룹, 2단계 인증 끔 — 모니터링 전용 계정 권장)') }), user,
-    h('label', { text: hostId ? t('비밀번호 (다시 입력)') : t('비밀번호') }), pass,
+    labelFor(url, t('DSM 주소')), url, httpWarn,
+    labelFor(user, t('DSM 계정 (administrators 그룹, 2단계 인증 끔 — 모니터링 전용 계정 권장)')), user,
+    labelFor(pass, hostId ? t('비밀번호 (다시 입력)') : t('비밀번호')), pass,
     pinBox, err,
     h('div', { class: 'actions' },
       h('button', { class: 'btn', type: 'button', text: t('취소'), onclick: closeModal }), btn),
@@ -850,13 +939,14 @@ function histGaps(d, keys) {
 
 // liveGap does the same for a live buffer before a point at t (seconds) is
 // added: a hole longer than three intervals is an outage. The limit is at
-// least 6 s, so the switch between 1 s and 10 s sampling is not one, and at
+// least 15 s, like the offline mark: when the last viewer leaves, sampling
+// goes from 1 s to 10 s, and that first 10 s step is no outage. It is at
 // most 30 s (agents never sample slower than every 10 s).
 function liveGap(buf, t) {
   const n = buf.ts.length;
   if (!n) return;
   const last = buf.ts[n - 1], step = n > 1 ? Math.min(last - buf.ts[n - 2], 10) : 0;
-  if (t - last <= Math.max(3 * step, 6)) return;
+  if (t - last <= Math.max(3 * step, 15)) return;
   for (const k of Object.keys(buf)) buf[k].push(k === 'ts' ? (last + t) / 2 : null);
 }
 
@@ -882,6 +972,20 @@ function legendTime(v) {
   return `${d.getMonth() + 1}/${d.getDate()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
+// Axis steps. Bytes are shown in units of 1024, so only steps of 1024ⁿ give
+// round labels (5 MB/s, not 4.8 MB/s), and 512, not 500, leads over to the
+// next unit (512 MB, 1 GB, 1.5 GB). The other scales skip uPlot's 2.5:
+// labels without decimals turned 2.5 % and 7.5 % into "3%" and "8%".
+const BYTE_STEPS = [0, 1, 2, 3, 4, 5].flatMap(e => [1, 2, 5, 10, 20, 50, 100, 200, 512].map(n => n * 1024 ** e));
+// Time: uPlot goes from 1 to 5 minutes, which left narrow live charts with one
+// or two labels, and below 1 s, which repeated them.
+const MIN = 60, HOUR = 3600, DAY = 86400;
+const TIME_STEPS = [1, 2, 5, 10, 20, 30, MIN, 2 * MIN, 5 * MIN, 10 * MIN, 20 * MIN, 30 * MIN, HOUR, 2 * HOUR, 3 * HOUR, 4 * HOUR, 6 * HOUR, 8 * HOUR, 12 * HOUR,
+  ...[1, 2, 3, 4, 5, 7, 10, 15, 30, 60, 90, 120, 180, 365].map(d => d * DAY)];
+// Room for a label: "18:05", or "18:05:30" where steps get shorter than a minute.
+const timeSpace = (u, i, min, max, dim) => 30 * dim / (max - min) >= 44 ? 58 : 44;
+const WHOLE_STEPS = [1, 2, 5, 10, 20, 25, 50, ...[2, 3, 4, 5, 6].flatMap(e => [1, 2, 5].map(n => n * 10 ** e))];
+
 // yRange: [min, max] fixed, or a number = smallest top of an auto scale (so a
 // flat-zero series does not get 0 / 0.5 / 1 B/s ticks).
 function makeChart(el, series, yFmt, yRange) {
@@ -892,13 +996,21 @@ function makeChart(el, series, yFmt, yRange) {
     ticks: { stroke: color('--line'), width: 1 },
     font: '11px ' + color('--mono'),
   };
+  const steps = yFmt === fmt.rate || yFmt === fmt.bytes ? BYTE_STEPS : WHOLE_STEPS;
+  const yLabel = v => yFmt(v).replace(/\.0(?=\D|$)/, ''); // "5 MB/s", not "5.0 MB/s"
+  // The legend's time and values appear only while the pointer is on the
+  // chart (.pointing). One line needs no legend: the title names it.
+  const box = el.parentElement;
+  box?.classList.toggle('one-line', series.length === 1);
   const opts = {
     width: el.clientWidth || 400,
     height: 180,
     cursor: { drag: { x: false, y: false } },
     legend: { live: true },
+    hooks: { setCursor: [u => box?.classList.toggle('pointing', u.cursor.idx != null)] },
     scales: { x: { time: true }, y: Array.isArray(yRange) ? { range: yRange } : { range: (u, min, max) => [0, Math.max(max, floor) * 1.1] } },
-    axes: [{ ...axis, values: timeAxis }, { ...axis, size: 70, values: (u, vals) => vals.map(yFmt) }],
+    axes: [{ ...axis, values: timeAxis, incrs: TIME_STEPS, space: timeSpace, size: (u, vals) => vals?.some(v => v?.includes('\n')) ? 46 : 30 },
+      { ...axis, size: 70, space: 26, incrs: steps, values: (u, vals) => vals.map(yLabel) }],
     series: [{ label: t('시각'), value: (u, v) => legendTime(v) },
       ...series.map((s, i) => ({
         label: s.label,
@@ -1093,20 +1205,20 @@ async function pageHost(id) {
   // instead of widening the page.
   $app.append(coresPanel, h('div', { class: 'two-col' },
     h('div', { class: 'panel' }, h('h2', { text: t('디스크') }), tbl(
-      h('thead', {}, h('tr', {}, [t('마운트'), t('장치'), t('파일시스템')].map(t => h('th', { text: t })),
+      h('thead', {}, h('tr', {}, [[t('마운트')], [t('장치'), 'hide-sm'], [t('파일시스템'), 'hide-sm']].map(([t, cls]) => h('th', { class: cls, text: t })),
         h('th', { class: 'r', text: t('사용') }), h('th', { class: 'r', text: t('전체#size') }), h('th', { class: 'r', text: '%' }))), diskBody)),
     h('div', { class: 'panel' }, h('h2', { text: t('네트워크 인터페이스') }), tbl(
       h('thead', {}, h('tr', {}, [t('이름'), t('주소')].map(t => h('th', { text: t })),
         h('th', { class: 'r', text: '↓' }), h('th', { class: 'r', text: '↑' }))), nicBody)),
   ), sensorPanel);
 
-  const thr = (...cols) => h('thead', {}, h('tr', {}, cols.map(([t, r]) => h('th', { class: r ? 'r' : null, text: t }))));
+  const thr = (...cols) => h('thead', {}, h('tr', {}, cols.map(([t, r, cls]) => h('th', { class: [r && 'r', cls].filter(Boolean).join(' ') || null, text: t }))));
   const gpuBody = h('tbody');
   const gpuPanel = h('div', { class: 'panel', hidden: true }, h('h2', { text: 'GPU' }),
     tbl(thr([t('이름')], [t('사용률'), 1], [t('메모리'), 1], [t('온도'), 1], [t('전력'), 1]), gpuBody));
   const smartBody = h('tbody');
   const smartPanel = h('div', { class: 'panel', hidden: true }, h('h2', { text: t('디스크 상태 (S.M.A.R.T.)') }),
-    tbl(thr([t('장치')], [t('모델')], [t('상태')], [t('온도'), 1], [t('사용 시간'), 1], [t('수명 사용'), 1], [t('불량/재할당'), 1]), smartBody));
+    tbl(thr([t('장치')], [t('모델')], [t('상태')], [t('온도'), 1], [t('사용 시간'), 1, 'hide-sm'], [t('수명 사용'), 1, 'hide-sm'], [t('불량/재할당'), 1]), smartBody));
   $app.append(gpuPanel, smartPanel);
 
 
@@ -1233,8 +1345,10 @@ async function pageHost(id) {
     // Disks at 75 % or more are coloured like the meters (warn, crit).
     syncRows(diskBody, (d.disks || []).map(x => {
       const p = x.total ? x.used / x.total * 100 : 0;
-      return [x.mount, x.mount, [x.device, 'muted'], [x.fs, 'muted'],
-        [fmt.bytes(x.used), 'r num'], [fmt.bytes(x.total), 'r num'], [fmt.pct(p), `r num ${level(p)}`.trim()]];
+      // A NAS also reports the state of the volume itself.
+      const state = x.problem || x.note;
+      return [x.mount, state ? [`${tServer(x.mount)} · ${tServer(state)}`, `mount ${x.problem ? 'crit' : 'warn'}`] : [x.mount, 'mount'], [x.device, 'muted fit hide-sm', x.device], [x.fs, 'muted hide-sm'],
+        [x.total ? fmt.bytes(x.used) : '–', 'r num'], [x.total ? fmt.bytes(x.total) : '–', 'r num'], [x.total ? fmt.pct(p) : '–', `r num ${level(p)}`.trim()]];
     }));
 
     const rates = new Map((s?.nics || []).map(n => [n.name, n]));
@@ -1245,7 +1359,7 @@ async function pageHost(id) {
       const r = rates.get(n.name);
       const addr = n.addrs.filter(a => !a.startsWith('fe80')).join(', ') || (n.mac || '');
       return [n.name, n.name + (n.speed_mbps ? ` (${n.speed_mbps >= 1000 ? n.speed_mbps / 1000 + 'G' : n.speed_mbps + 'M'})` : ''),
-        [addr, 'muted ellipsis', addr], [r ? fmt.rate(r.rx) : '', 'r num'], [r ? fmt.rate(r.tx) : '', 'r num']];
+        [addr, 'muted fit', addr], [r ? fmt.rate(r.rx) : '', 'r num'], [r ? fmt.rate(r.tx) : '', 'r num']];
     }));
 
     const sensors = [...(s?.temps || []).map(x => [tServer(x.label), fmt.temp(x.c)]), ...(s?.fans || []).map(f => [tServer(f.label), `${f.rpm} RPM`])];
@@ -1264,11 +1378,14 @@ async function pageHost(id) {
     syncRows(smartBody, smart.map(x => {
       const bad = [x.media_errors, x.reallocated, x.pending].filter(v => v != null);
       const state = x.standby ? [t('대기 중 (깨우지 않음)'), 'faint']
-        : x.healthy == null ? '–' : [x.healthy ? t('정상') : t('검사 실패'), x.healthy ? 'ok' : 'crit'];
-      return [x.device, x.device, [x.model, x.protocol].filter(Boolean).join(' · '), state,
+        : x.problem ? [tServer(x.problem), 'crit']
+        : x.healthy == null ? (x.note ? [tServer(x.note), 'warn'] : '–')
+        : x.healthy ? [[t('정상'), x.note && tServer(x.note)].filter(Boolean).join(' · '), 'ok'] : [t('검사 실패'), 'crit'];
+      const model = [x.model, x.protocol].filter(Boolean).join(' · ');
+      return [x.device, x.device, [model, 'fit model', model], state,
         [opt(x.temp, fmt.temp), 'r num'],
-        [opt(x.power_on_hours, v => t('{n}시간', { n: v.toLocaleString(LOCALE) })), 'r num'],
-        [opt(x.percent_used, v => `${v}%`), 'r num'],
+        [opt(x.power_on_hours, v => t('{n}시간', { n: v.toLocaleString(LOCALE) })), 'r num hide-sm'],
+        [opt(x.percent_used, v => `${v}%`), 'r num hide-sm'],
         [bad.length ? bad.reduce((a, b) => a + b, 0).toLocaleString(LOCALE) : '–', bad.some(v => v > 0) ? 'r num crit' : 'r num']];
     }));
 
@@ -1391,7 +1508,9 @@ function containerTable(hostId) {
   const hist = new Map(); // name -> {cpu: [], mem: []}
   const rows = new Map();
   // Sortable headers hold a button, so they work from the keyboard too.
-  const head = h('tr', {}, cols.map(([k, label, num, noSort]) => h('th', { class: num ? 'r' : null, 'data-k': k },
+  // Narrower windows give up the least useful columns first.
+  const hide = { image: 'hide-md', cpu_t: 'hide-md', mem_t: 'hide-lg', net: 'hide-sm', blk: 'blk hide-sm', pids: 'hide-sm' };
+  const head = h('tr', {}, cols.map(([k, label, num, noSort]) => h('th', { class: `${num ? 'r' : ''} ${hide[k] || ''}`.trim(), 'data-k': k },
     noSort ? label : h('button', {
       type: 'button', class: 'sort', text: label,
       onclick: () => { if (sortKey === k) sortAsc = !sortAsc; else { sortKey = k; sortAsc = !num; } orderKey = ''; draw(); },
@@ -1408,9 +1527,9 @@ function containerTable(hostId) {
     if (!ts || ts <= lastTS) return;
     // The stream was closed or the host silent: leave a gap, not a joined
     // line. Like liveGap: more than three steps (step capped at 10 s, so the
-    // limit is 6 to 30 s), so 10 s cadences (idle, DB busy) are no outage.
+    // limit is 15 to 30 s), so 10 s cadences (idle, DB busy) are no outage.
     const step = prevTS ? Math.min(lastTS - prevTS, 10000) : 0;
-    const gap = lastTS && ts - lastTS > Math.max(3 * step, 6000);
+    const gap = lastTS && ts - lastTS > Math.max(3 * step, 15000);
     prevTS = lastTS;
     lastTS = ts;
     const running = new Map(containers.filter(c => c.state === 'running').map(c => [c.name, c]));
@@ -1427,15 +1546,17 @@ function containerTable(hostId) {
   function row(name) {
     let r = rows.get(name);
     if (r) return r;
-    const cells = cols.map(([, , num]) => h('td', { class: num ? 'r num' : '' }));
+    const cells = cols.map(([k, , num]) => h('td', { class: `${num ? 'r num' : ''} ${hide[k] || ''}`.trim() }));
     const link = h('a', { href: ctrHref(hostId, name), 'data-link': true, text: name });
     cells[0].append(link);
-    cells[1].className = 'ellipsis muted';
+    cells[1].className = 'fit muted hide-md';
+    const memUsed = document.createTextNode(''), memLimit = h('span', { class: 'hide-sm' }); // phones: no room for the limit
+    cells[5].append(memUsed, memLimit);
     const cpuSpark = sparkline('--c1'), memSpark = sparkline('--c2');
     cells[4].append(cpuSpark.el); cells[6].append(memSpark.el);
-    cells[4].className = cells[6].className = 'spark-cell';
+    cells[4].className = 'spark-cell hide-md'; cells[6].className = 'spark-cell hide-lg';
     const tr = h('tr', { class: 'clickable', onclick: e => { if (!e.target.closest('a')) go(ctrHref(hostId, name)); } }, cells);
-    r = { tr, cells, cpuSpark, memSpark };
+    r = { tr, cells, cpuSpark, memSpark, memUsed, memLimit };
     rows.set(name, r);
     return r;
   }
@@ -1476,7 +1597,9 @@ function containerTable(hostId) {
       const stCls = run ? 'state-running' : 'state-other';
       if (t[2].className !== stCls) t[2].className = stCls;
       setText(t[3], val(() => fmt.pct(cpuShare(c.cpu, threads))));
-      setText(t[5], val(() => c.mem_limit && c.mem_limit < memTotal ? `${fmt.bytes(c.mem_used)} / ${fmt.bytes(c.mem_limit)}` : fmt.bytes(c.mem_used)));
+      const used = val(() => fmt.bytes(c.mem_used));
+      if (r.memUsed.nodeValue !== used) r.memUsed.nodeValue = used;
+      setText(r.memLimit, run && !c.partial && c.mem_limit && c.mem_limit < memTotal ? ` / ${fmt.bytes(c.mem_limit)}` : '');
       setText(t[7], val(() => `${fmt.rate(c.net_rx)} / ${fmt.rate(c.net_tx)}`));
       setText(t[8], val(() => `${fmt.rate(c.blk_r)} / ${fmt.rate(c.blk_w)}`));
       setText(t[9], val(() => String(c.pids || '')));
@@ -2002,7 +2125,10 @@ async function pageDashboard(id) {
     const yFmt = metricFmt(w.metric, ctr);
     const box = h('div', { class: 'chart' });
     const now = h('span', { class: 'now' });
-    const head = h('h3', {}, h('span', { class: 'ttl', text: autoTitle(w) }),
+    // A title of the user's own does not say what the line is.
+    const of = !many && w.title ? targetName(w.targets[0]) : '';
+    const head = h('h3', {}, h('span', { class: 'ttl', text: autoTitle(w), title: [autoTitle(w), of].filter(Boolean).join(' · ') }),
+      of ? h('span', { class: 'of', text: of }) : null,
       w.range !== 'live' ? h('span', { class: 'range-tag', text: RANGES.find(r => r[0] === w.range)?.[1] || w.range }) : null, now);
     const el = h('div', { class: 'chart-box' }, head, box);
     const c = makeChart(box, series, ctr ? (def.ctrFmt ? fmt.bytes : def.axis) : def.axis, ctr ? def.ctrRange ?? def.range : def.range);
@@ -2128,7 +2254,7 @@ async function pageDashboard(id) {
     // this widget already uses (a stopped container stays pickable).
     const ctrs = [];
     await Promise.all(agents.filter(x => x.docker_on).map(async x => {
-      try { (await api('GET', `/api/hosts/${x.id}`)).sample?.containers?.forEach(c => ctrs.push({ host: x.id, ctr: c.name })); }
+      try { (await api('GET', `/api/hosts/${x.id}`)).sample?.containers?.forEach(c => ctrs.push({ host: x.id, ctr: c.name, run: c.state === 'running' })); }
       catch (_) { /* host gone meanwhile */ }
     }));
     for (const x of old?.targets || []) if (x.ctr && !ctrs.some(y => tKey(y) === tKey(x))) ctrs.push(x);
@@ -2144,7 +2270,7 @@ async function pageDashboard(id) {
     const targetBox = h('div', { class: 'dash-targets' });
     const countHint = h('div', { class: 'field-hint' });
     const err = h('div', { class: 'error' });
-    const rangeField = h('div', {}, h('label', { text: t('기간') }), rangeSel);
+    const rangeField = h('div', {}, labelFor(rangeSel, t('기간')), rangeSel);
     const typeSeg = h('div', { class: 'ranges' });
     const kindSeg = h('div', { class: 'ranges' });
 
@@ -2170,7 +2296,8 @@ async function pageDashboard(id) {
             draw();
           } });
         const hx = hostsById.get(x.host);
-        return h('label', { class: 'dash-target' }, input, h('span', { class: `status ${hx?.online ? 'on' : ''}` }), h('span', { text: targetName(x) }));
+        const st = !hx?.online ? '' : x.ctr && !x.run ? 'idle' : 'on';
+        return h('label', { class: 'dash-target' }, input, h('span', { class: `status ${st}` }), h('span', { text: targetName(x) }));
       }));
       if (!items.length) targetBox.append(h('div', { class: 'muted', text: t('고를 수 있는 대상이 없습니다') }));
       setText(countHint, type === 'line' ? t('{n}개 선택 (최대 {max}개, 둘 이상이면 한 그래프에 겹쳐 그립니다)', { n: picked.size, max: DASH_MAX_TARGETS }) : '');
@@ -2199,10 +2326,10 @@ async function pageDashboard(id) {
       h('h1', { text: old ? t('위젯 수정') : t('위젯 추가') }),
       h('label', { text: t('형태') }), typeSeg,
       h('label', { text: t('대상') }), kindSeg, targetBox, countHint,
-      h('label', { text: t('지표') }), metricSel,
+      labelFor(metricSel, t('지표')), metricSel,
       rangeField,
-      h('label', { text: t('크기') }), sizeSel,
-      h('label', { text: t('제목 (선택)') }), titleIn,
+      labelFor(sizeSel, t('크기')), sizeSel,
+      labelFor(titleIn, t('제목 (선택)')), titleIn,
       err,
       h('div', { class: 'actions' },
         h('button', { class: 'btn', type: 'button', text: t('취소'), onclick: closeModal }),
@@ -2234,7 +2361,7 @@ function renderAlertList(box, msgs) {
 }
 
 const DELETED_HOST = '(삭제된 호스트)'; // the server's name for a host that no longer exists
-const ALERT_KIND = { cpu: 'CPU', mem: t('메모리'), temp: t('온도'), disk: t('디스크'), smart: t('디스크 상태'), offline: t('오프라인'), container: t('컨테이너') };
+const ALERT_KIND = { cpu: 'CPU', mem: t('메모리'), temp: t('온도'), disk: t('디스크'), smart: t('디스크 상태'), volume: t('볼륨 상태'), offline: t('오프라인'), container: t('컨테이너') };
 const dateTime = ts => legendTime(ts);
 
 function pageAlerts() {
@@ -2260,6 +2387,7 @@ function pageAlerts() {
 
   const openTable = tbl(head(t('호스트'), t('종류'), t('내용'), t('시작'), t('경과')), openBody);
   const recentTable = tbl(head(t('호스트'), t('종류'), t('내용'), t('시작'), t('지속')), recentBody);
+  openTable.classList.add('alert-table'); recentTable.classList.add('alert-table');
   async function load() {
     try {
       const d = await api('GET', '/api/alerts');
@@ -2291,7 +2419,7 @@ function pageAlerts() {
     container: ctr.checked, webhook: hook.value.trim(),
   });
   const say = (text, bad) => { msg.className = bad ? 'error' : 'muted'; msg.textContent = text; };
-  const field = (label, input) => h('div', {}, h('label', { text: label }), input);
+  const field = (label, input) => h('div', {}, labelFor(input, label), input);
 
   $app.append(
     h('div', { class: 'page-head' }, h('h1', { text: t('알림') })),
@@ -2310,7 +2438,7 @@ function pageAlerts() {
         field(t('CPU 사용률 (%)'), f.cpu), field(t('메모리 사용률 (%)'), f.mem), field(t('디스크 사용률 (%)'), f.disk),
         field(t('CPU 온도 (℃)'), f.temp), field(t('지속 시간 (초)'), f.for_sec), field(t('오프라인 판정 (초)'), f.offline_sec)),
       h('label', { class: 'check' }, ctr, t('실행 중이던 컨테이너가 멈추면 알림')),
-      h('label', { text: t('웹훅 (Discord, Slack, 또는 JSON을 받는 주소)') }), hook,
+      labelFor(hook, t('웹훅 (Discord, Slack, 또는 JSON을 받는 주소)')), hook,
       h('div', { class: 'row-actions' },
         h('button', { class: 'btn primary', type: 'submit', text: t('저장') }),
         h('button', {
@@ -2377,9 +2505,9 @@ function pageSettings() {
     },
   },
     h('h2', { text: t('비밀번호 변경') }),
-    h('div', { class: 'field' }, h('label', { text: t('현재 비밀번호') }), cur),
-    h('div', { class: 'field' }, h('label', { text: t('새 비밀번호') }), nw),
-    h('div', { class: 'field' }, h('label', { text: t('새 비밀번호 확인') }), nw2),
+    h('div', { class: 'field' }, labelFor(cur, t('현재 비밀번호')), cur),
+    h('div', { class: 'field' }, labelFor(nw, t('새 비밀번호')), nw),
+    h('div', { class: 'field' }, labelFor(nw2, t('새 비밀번호 확인')), nw2),
     hint,
     h('div', { class: 'row-actions' }, btn),
     msg);

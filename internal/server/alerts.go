@@ -26,13 +26,16 @@ import (
 // Alerts are evaluated on the server every sweep (5 s) against the latest
 // sample of each host. A condition must hold for ForSec before it fires
 // (CPU, memory, temperature) so short spikes stay quiet; a single round
-// below the line does not restart that clock. Disk, offline and
-// stopped-container alerts fire at once. Each firing and resolution is
-// stored in the alerts table and, if a webhook is set, posted to it.
+// below the line does not restart that clock. Disk usage, the state of
+// drives and volumes, offline and stopped-container alerts fire at once.
+// Each firing and resolution is stored in the alerts table and, if a webhook
+// is set, posted to it. When the state of a drive or volume changes while its
+// alert is open, the alert gets the new text and is posted again.
 //
 // An open alert is resolved only on evidence that the problem is gone, not
 // because data is missing: a host not heard from since this server started,
-// a Docker error, or disk usage and S.M.A.R.T. not yet re-sent keep alerts
+// a Docker error, disk usage and S.M.A.R.T. not yet re-sent, or a drive or
+// volume in a state that proves nothing (asleep, being repaired) keep alerts
 // open.
 
 const settingAlertRules = "alert_rules"
@@ -43,7 +46,7 @@ const hysteresis = 5
 
 // refreshGrace: how long after a restarted server got a host's static info
 // again it still waits for that host's disk usage and S.M.A.R.T. (the agent
-// sends them within a sample or two).
+// sends them within a sample or two). A NAS is waited for until it was read.
 const refreshGrace = time.Minute
 
 type AlertRules struct {
@@ -202,7 +205,8 @@ const (
 	// no containers yet (it learns Docker is on from the first reply).
 	ctrGoneWait = 30 * time.Second
 	// maxOpenPerHost bounds the alerts one host can open (one per disk,
-	// S.M.A.R.T. device and container): each costs a DB row and a webhook.
+	// volume, S.M.A.R.T. device and container): each costs a DB row and a
+	// webhook.
 	maxOpenPerHost = 50
 )
 
@@ -338,6 +342,12 @@ func (a *Alerter) Evaluate(now time.Time) {
 	for k, c := range conds {
 		if al := a.active[k]; al != nil {
 			al.value = c.value
+			// The state of a drive or volume got worse (a degraded volume
+			// crashed) or changed: that is news. The other messages carry
+			// numbers that move all the time.
+			if (k.kind == "smart" || k.kind == "volume") && c.message != al.message {
+				a.reword(ctx, al, c.message, hosts[k.host])
+			}
 			continue
 		}
 		if c.delay > 0 {
@@ -467,11 +477,27 @@ func (a *Alerter) collect(r AlertRules, now time.Time) (map[alertKey]condition, 
 		// refreshGrace after the static info (a host without smartctl
 		// never sends S.M.A.R.T.), missing or old data is not "healthy".
 		waiting := !h.refreshed || now.Sub(h.refreshedAt) < refreshGrace
-		if !h.disksSeen && waiting {
+		// A NAS's storage is read on its own and may fail for longer.
+		if !h.disksSeen && (waiting || h.source != "") {
 			unknown[alertKey{host: id, kind: "disk"}] = true
+			unknown[alertKey{host: id, kind: "volume"}] = true
 		} else {
+			listed, lostPool := map[string]bool{}, false
 			for _, d := range h.disks {
-				if d.Total == 0 {
+				listed[d.Mount] = true
+				lostPool = lostPool || (d.Problem != "" && strings.HasPrefix(d.Mount, poolName))
+				switch k := (alertKey{id, "volume", d.Mount}); {
+				case d.Problem != "":
+					what := "볼륨 " + d.Mount
+					if strings.HasPrefix(d.Mount, poolName) {
+						what = d.Mount
+					}
+					conds[k] = condition{message: fmt.Sprintf("%s 상태 이상: %s", what, d.Problem)}
+				case d.Note != "":
+					unknown[k] = true // being repaired, say: not healthy again yet
+				}
+				if d.Total == 0 { // a crashed NAS volume: how full it was is not known any more
+					unknown[alertKey{id, "disk", d.Mount}] = true
 					continue
 				}
 				p := float64(d.Used) / float64(d.Total) * 100
@@ -479,13 +505,25 @@ func (a *Alerter) collect(r AlertRules, now time.Time) (map[alertKey]condition, 
 					conds[k] = condition{value: p, message: fmt.Sprintf("디스크 %s 사용률 %.0f%% (기준 %.0f%%)", d.Mount, p, r.Disk)}
 				}
 			}
+			// Volumes that went away with their pool are lost, not repaired.
+			for k := range a.active {
+				if lostPool && k.host == id && (k.kind == "volume" || k.kind == "disk") && !listed[k.target] {
+					unknown[k] = true
+				}
+			}
 		}
-		if h.smart == nil && waiting {
+		// A NAS always has drives: no list means it could not be read yet.
+		if h.smart == nil && (waiting || h.source != "") {
 			unknown[alertKey{host: id, kind: "smart"}] = true
 		}
 		for _, d := range h.smart {
-			if d.Healthy != nil && !*d.Healthy {
-				conds[alertKey{id, "smart", d.Device}] = condition{message: fmt.Sprintf("디스크 %s (%s) S.M.A.R.T. 검사 실패", d.Device, d.Model)}
+			switch k := (alertKey{id, "smart", d.Device}); {
+			case d.Healthy == nil:
+				unknown[k] = true // asleep, or a state we do not know: no sign that it got better
+			case !*d.Healthy && d.Problem != "":
+				conds[k] = condition{message: fmt.Sprintf("디스크 %s (%s) 상태 이상: %s", d.Device, d.Model, d.Problem)}
+			case !*d.Healthy:
+				conds[k] = condition{message: fmt.Sprintf("디스크 %s (%s) S.M.A.R.T. 검사 실패", d.Device, d.Model)}
 			}
 		}
 
@@ -574,6 +612,18 @@ func (a *Alerter) fire(ctx context.Context, k alertKey, c condition, host string
 	log.Printf("알림 발생: %q: %q", host, c.message)
 	a.send(fmt.Sprintf("🔴 [경고] %s: %s", host, c.message))
 	return true
+}
+
+// reword gives an open alert a new text and announces it. If it cannot be
+// stored, the old text stays and the next round tries again.
+func (a *Alerter) reword(ctx context.Context, al *activeAlert, message, host string) {
+	if _, err := a.db.ExecContext(ctx, "UPDATE alerts SET message=? WHERE id=?", message, al.id); err != nil {
+		log.Printf("알림 저장 실패: %v", err)
+		return
+	}
+	al.message = message
+	log.Printf("알림 변경: %q: %q", host, message)
+	a.send(fmt.Sprintf("🔴 [경고] %s: %s", host, message))
 }
 
 func (a *Alerter) resolve(ctx context.Context, k alertKey, al *activeAlert, host string, hostExists bool, now time.Time) {

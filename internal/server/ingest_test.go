@@ -172,7 +172,8 @@ func TestSanitizeCaps(t *testing.T) {
 		Cores:      make([]float64, maxCores+5),
 		Temps:      make([]proto.Sensor, maxItems+1),
 		Containers: make([]proto.Container, maxContainers+1),
-		Disks:      []proto.DiskUsage{{Mount: "/mnt/\x1b[31mred\nline"}},
+		Disks:      []proto.DiskUsage{{Mount: "/mnt/\x1b[31mred\nline", Problem: strings.Repeat("고", 100)}},
+		Smart:      []proto.Smart{{Device: "sda", Note: "a\nb"}},
 		DockerErr:  strings.Repeat("é", 600),
 	}
 	s.Containers[0] = proto.Container{Name: "web\r\n2026/01/01 forged", Image: strings.Repeat("x", 300), CPU: -1}
@@ -183,6 +184,9 @@ func TestSanitizeCaps(t *testing.T) {
 	c := s.Containers[0]
 	if c.Name != "web2026/01/01 forged" || len([]rune(c.Image)) != 255 || c.CPU != 0 {
 		t.Fatalf("container: %q %d %v", c.Name, len(c.Image), c.CPU)
+	}
+	if len([]rune(s.Disks[0].Problem)) != 64 || s.Smart[0].Note != "ab" {
+		t.Fatalf("states: %q %q", s.Disks[0].Problem, s.Smart[0].Note)
 	}
 	if s.Disks[0].Mount != "/mnt/[31mredline" || len([]rune(s.DockerErr)) != 512 {
 		t.Fatalf("strings: %q %d", s.Disks[0].Mount, len([]rune(s.DockerErr)))
