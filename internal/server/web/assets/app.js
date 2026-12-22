@@ -1087,7 +1087,7 @@ async function pageHost(id) {
   const diskBody = h('tbody');
   const nicBody = h('tbody');
   const sensorBody = h('tbody');
-  const sensorPanel = h('div', { class: 'panel' }, h('h2', { text: t('센서') }),
+  const sensorPanel = h('div', { class: 'panel sensors' }, h('h2', { text: t('센서') }),
     tbl(h('thead', {}, h('tr', {}, h('th', { text: t('이름') }), h('th', { class: 'r', text: t('값') }))), sensorBody));
   // tbl(): long mounts and addresses scroll inside the panel on phones
   // instead of widening the page.
@@ -1874,6 +1874,7 @@ async function pageDashboard(id) {
   async function save(next) {
     try { dash = await api('PUT', `/api/dashboards/${id}`, next); }
     catch (e) { alert(e.message); }
+    if (stale(gen)) return; // left the page meanwhile: build() would start charts nobody stops
     build();
   }
   async function rename() {
@@ -1995,7 +1996,9 @@ async function pageDashboard(id) {
   function lineWidget(w) {
     const ctr = !!w.targets[0].ctr, def = DASH_METRICS[w.metric];
     const many = w.targets.length > 1;
-    const series = w.targets.map((x, i) => ({ label: targetName(x), color: many ? color(`--s${i + 1}`) : undefined, fill: !many }));
+    // Containers of one host: the host name in every legend entry says nothing.
+    const oneHost = ctr && many && w.targets.every(x => x.host === w.targets[0].host);
+    const series = w.targets.map((x, i) => ({ label: oneHost ? x.ctr : targetName(x), color: many ? color(`--s${i + 1}`) : undefined, fill: !many }));
     const yFmt = metricFmt(w.metric, ctr);
     const box = h('div', { class: 'chart' });
     const now = h('span', { class: 'now' });
@@ -2072,7 +2075,7 @@ async function pageDashboard(id) {
   // Drag to reorder (edit mode); the arrow buttons do the same by keyboard.
   let dragFrom = null;
   grid.addEventListener('dragstart', e => { const c = e.target.closest?.('.dash-cell'); if (c) { dragFrom = +c.dataset.i; c.classList.add('dragging'); } });
-  grid.addEventListener('dragend', e => { e.target.closest?.('.dash-cell')?.classList.remove('dragging'); });
+  grid.addEventListener('dragend', e => { dragFrom = null; e.target.closest?.('.dash-cell')?.classList.remove('dragging'); });
   grid.addEventListener('dragover', e => { if (dragFrom != null) e.preventDefault(); });
   grid.addEventListener('drop', e => {
     e.preventDefault();
@@ -2134,10 +2137,10 @@ async function pageDashboard(id) {
     let type = old?.type || 'line', kind = old?.targets[0]?.ctr ? 'ctr' : 'host';
     const picked = new Set((old?.targets || []).map(tKey));
     const titleIn = h('input', { type: 'text', maxlength: 64, value: old?.title || '', placeholder: t('비우면 자동') });
-    const metricSel = h('select', { class: 'lang-select' });
-    const rangeSel = h('select', { class: 'lang-select' }, RANGES.map(([k, label]) => h('option', { value: k, text: label })));
+    const metricSel = h('select', { class: 'field-select' });
+    const rangeSel = h('select', { class: 'field-select' }, RANGES.map(([k, label]) => h('option', { value: k, text: label })));
     rangeSel.value = old?.range || 'live';
-    const sizeSel = h('select', { class: 'lang-select' }, DASH_SIZES.map(([k, label]) => h('option', { value: k, text: label })));
+    const sizeSel = h('select', { class: 'field-select' }, DASH_SIZES.map(([k, label]) => h('option', { value: k, text: label })));
     const targetBox = h('div', { class: 'dash-targets' });
     const countHint = h('div', { class: 'field-hint' });
     const err = h('div', { class: 'error' });
@@ -2305,7 +2308,7 @@ function pageAlerts() {
       h('p', { class: 'hint', text: t('0을 넣으면 그 항목은 끕니다. CPU·메모리·온도는 지속 시간 동안 계속 넘을 때만 알립니다. 잠깐 한 번 기준 아래로 내려간 것으로는 시간을 다시 재지 않습니다.') }),
       h('div', { class: 'rules' },
         field(t('CPU 사용률 (%)'), f.cpu), field(t('메모리 사용률 (%)'), f.mem), field(t('디스크 사용률 (%)'), f.disk),
-        field(t('CPU 온도 (°C)'), f.temp), field(t('지속 시간 (초)'), f.for_sec), field(t('오프라인 판정 (초)'), f.offline_sec)),
+        field(t('CPU 온도 (℃)'), f.temp), field(t('지속 시간 (초)'), f.for_sec), field(t('오프라인 판정 (초)'), f.offline_sec)),
       h('label', { class: 'check' }, ctr, t('실행 중이던 컨테이너가 멈추면 알림')),
       h('label', { text: t('웹훅 (Discord, Slack, 또는 JSON을 받는 주소)') }), hook,
       h('div', { class: 'row-actions' },

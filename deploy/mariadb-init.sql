@@ -12,7 +12,8 @@
 CREATE DATABASE IF NOT EXISTS monitoring CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS 'monitoring'@'%' IDENTIFIED BY 'change-me';  -- same value as MON_DB_PASSWORD in .env
 -- Only this database; the account cannot see other services' data.
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON monitoring.* TO 'monitoring'@'%';
+-- DROP is for upgrades that rename a table (MariaDB asks for it on the old name).
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON monitoring.* TO 'monitoring'@'%';
 -- Re-running this file also resets the password (CREATE USER IF NOT EXISTS
 -- leaves an existing account alone).
 ALTER USER 'monitoring'@'%' IDENTIFIED BY 'change-me';

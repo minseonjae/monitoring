@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -164,7 +165,15 @@ func (s *Store) migrate(ctx context.Context) error {
 	// history query folds them into 10 s steps) under the new name.
 	for _, t := range [][2]string{{"host_5s", "host_10s"}, {"container_5s", "container_10s"}} {
 		if err := s.renameTable(ctx, t[0], t[1]); err != nil {
-			return fmt.Errorf("테이블 이름 변경 실패 (%s → %s): %w", t[0], t[1], err)
+			if s.SQLite {
+				return fmt.Errorf("테이블 이름 변경 실패 (%s → %s): %w", t[0], t[1], err)
+			}
+			// MariaDB needs DROP on the old table to rename it, and accounts
+			// made by an older mariadb-init.sql do not have it. Start anyway
+			// with a new empty table: only the newest hours of the finest
+			// tier are in the old one.
+			log.Printf("테이블 이름 변경 실패 (%s → %s): %v — 새 %s 테이블로 시작합니다(1시간 그래프의 지난 구간만 비어 보임). "+
+				"남은 %s 테이블은 DB 관리자 계정으로 DROP TABLE %s 하면 지워집니다", t[0], t[1], err, t[1], t[0], t[0])
 		}
 	}
 	for _, stmt := range strings.Split(schema, "-- next") {

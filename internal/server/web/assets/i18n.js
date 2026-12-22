@@ -166,7 +166,7 @@ const I18N = {
     '0을 넣으면 그 항목은 끕니다. CPU·메모리·온도는 지속 시간 동안 계속 넘을 때만 알립니다. 잠깐 한 번 기준 아래로 내려간 것으로는 시간을 다시 재지 않습니다.':
       '0 turns a rule off. CPU, memory and temperature alert only when they stay above the limit for the whole duration; a single short dip below it does not restart the timer.',
     'CPU 사용률 (%)': 'CPU usage (%)', '메모리 사용률 (%)': 'Memory usage (%)', '디스크 사용률 (%)': 'Disk usage (%)',
-    'CPU 온도 (°C)': 'CPU temp (°C)', '지속 시간 (초)': 'Duration (s)', '오프라인 판정 (초)': 'Offline after (s)',
+    'CPU 온도 (℃)': 'CPU temp (℃)', '지속 시간 (초)': 'Duration (s)', '오프라인 판정 (초)': 'Offline after (s)',
     '실행 중이던 컨테이너가 멈추면 알림': 'Alert when a running container stops',
     '웹훅 (Discord, Slack, 또는 JSON을 받는 주소)': 'Webhook (Discord, Slack, or any URL that accepts JSON)',
     '웹훅 테스트': 'Test webhook', '보내는 중…': 'Sending…', '테스트 메시지를 보냈습니다.': 'Test message sent.', '최근 기록': 'Recent history',
@@ -403,7 +403,7 @@ const I18N = {
     '0을 넣으면 그 항목은 끕니다. CPU·메모리·온도는 지속 시간 동안 계속 넘을 때만 알립니다. 잠깐 한 번 기준 아래로 내려간 것으로는 시간을 다시 재지 않습니다.':
       '0 にするとその項目はオフです。CPU・メモリ・温度は、継続時間のあいだ超え続けたときだけ通知します。一瞬だけ下回っても、時間の計測はやり直しません。',
     'CPU 사용률 (%)': 'CPU 使用率 (%)', '메모리 사용률 (%)': 'メモリ使用率 (%)', '디스크 사용률 (%)': 'ディスク使用率 (%)',
-    'CPU 온도 (°C)': 'CPU 温度 (°C)', '지속 시간 (초)': '継続時間 (秒)', '오프라인 판정 (초)': 'オフライン判定 (秒)',
+    'CPU 온도 (℃)': 'CPU 温度 (℃)', '지속 시간 (초)': '継続時間 (秒)', '오프라인 판정 (초)': 'オフライン判定 (秒)',
     '실행 중이던 컨테이너가 멈추면 알림': '実行中のコンテナが止まったら通知',
     '웹훅 (Discord, Slack, 또는 JSON을 받는 주소)': 'Webhook (Discord、Slack、または JSON を受け取る URL)',
     '웹훅 테스트': 'Webhook テスト', '보내는 중…': '送信中…', '테스트 메시지를 보냈습니다.': 'テストメッセージを送りました。', '최근 기록': '最近の履歴',

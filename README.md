@@ -58,6 +58,7 @@ tar xzf monitoring-<버전>.tar.gz && cd monitoring-<버전>
 - 비밀번호와 `MON_SECRET_KEY`는 `install.sh`가 만들어 `.env`(권한 600)에 넣습니다. **`.env`는 따로 백업하세요.**
 - 업그레이드: 새 번들을 풀고 기존 `.env`를 복사한 뒤 `./install.sh`(방식 없이). compose 프로젝트 이름이 `monitoring`으로 고정이라 폴더가 달라도 같은 데이터(볼륨)를 씁니다. 새 테이블·컬럼·인덱스는 서버가 시작할 때 추가합니다.
   가장 촘촘한 저장 단위가 5초에서 10초로 바뀌어, 서버가 시작할 때 `host_5s`·`container_5s` 테이블 이름을 `host_10s`·`container_10s`로 바꿉니다(기존 행은 그대로 두고, 3시간 보관이 지나면 정리됨).
+  공용 MariaDB(external)에서 예전 `mariadb-init.sql`로 만든 계정은 `DROP` 권한이 없어 이름을 바꾸지 못합니다. 이때 서버는 로그에 알리고 새 빈 테이블로 시작합니다(1시간 그래프의 지난 구간만 비어 보임). 남은 `host_5s`·`container_5s`는 관리자 계정으로 `DROP TABLE` 하고, 이후 업그레이드를 위해 새 `mariadb-init.sql`을 다시 실행해 권한을 맞추세요.
   그보다 오래된 버전에서 올리면 5초 해상도 보관이 24시간에서 3시간으로 줄어, 업그레이드 후 첫 정리에서 지난 행이 지워집니다. 그 빈 공간은 DB가 다시 쓰고, 디스크로 돌려받으려면 `VACUUM`(SQLite)이나 `OPTIMIZE TABLE`(MariaDB)을 따로 실행해야 합니다.
 - `install.sh`는 데이터를 지우지 않습니다. 기존 설치(컨테이너·볼륨)가 있는데 `.env`가 없으면 멈추고 이전 폴더의 `.env`를 복사하라고 안내합니다(새 비밀번호·키로는 기존 DB와 NAS 비밀번호를 쓸 수 없음, 강행은 `FORCE_NEW=1`). `.env`에 저장된 방식과 다른 방식을 주면 빈 DB로 바뀌므로 멈춥니다(강행은 `FORCE_SWITCH=1`).
 - 되돌리기: 이전 번들 폴더에서 `./install.sh`.
