@@ -89,6 +89,7 @@ const I18N = {
     // enroll
     '에이전트 연결을 기다리는 중…': 'Waiting for the agent to connect…',
     '✓ "{name}" 등록됨 · 수신 중': '✓ "{name}" enrolled · receiving',
+    '이 기기에 Docker가 있습니다.': 'This machine runs Docker.', '컨테이너도 보기': 'Show containers too', '✓ 컨테이너도 수집합니다.': '✓ Containers are collected too.',
     '✓ "{name}" 등록됨 · 이제 run을 실행하세요': '✓ "{name}" enrolled · now start it with run',
     '운영체제': 'System', 'ARM 32비트': 'ARM 32-bit',
     'CPU를 모르면 대상 머신에서 uname -m을 실행하세요. aarch64는 ARM64(라즈베리파이), armv7l은 ARM 32비트(32비트 라즈베리파이 OS)입니다.':
@@ -151,7 +152,7 @@ const I18N = {
     'CPU (전체 코어 기준)': 'CPU (of all cores)', '메모리 합계': 'Memory total',
     '추가된 Docker가 없습니다': 'No Docker hosts added',
     '오른쪽 위 "Docker 추가"에서 Docker가 감지된 호스트를 골라 추가하세요.': 'Use "Add Docker" at the top right and pick a host where Docker was detected.',
-    '← Docker 전체': '← All Docker', 'Docker 추가': 'Add Docker', '제거': 'Remove',
+    '← Docker 전체': '← All Docker', 'Docker 추가': 'Add Docker', 'Docker 화면으로': 'Go to Docker', '제거': 'Remove',
     '"{name}"의 Docker 수집을 멈추고 목록에서 뺄까요?\n지금까지의 컨테이너 기록은 남습니다.':
       'Stop collecting Docker on "{name}" and remove it from the list?\nContainer history recorded so far is kept.',
     '실행 {a} / 전체 {b}': '{a} running / {b} total', '오프라인': 'Offline', 'CPU {cpu} · 메모리 {mem}': 'CPU {cpu} · memory {mem}',
@@ -349,6 +350,7 @@ const I18N = {
       'このホストの時計はサーバーより {d} 進んでいます。2分以上ずれると送信が拒否されるので、エージェントのマシンの時刻同期 (NTP) を確認してください。',
     '에이전트 연결을 기다리는 중…': 'エージェントの接続を待っています…',
     '✓ "{name}" 등록됨 · 수신 중': '✓「{name}」を登録 · 受信中',
+    '이 기기에 Docker가 있습니다.': 'この機器では Docker が動いています。', '컨테이너도 보기': 'コンテナも表示', '✓ 컨테이너도 수집합니다.': '✓ コンテナも収集します。',
     '✓ "{name}" 등록됨 · 이제 run을 실행하세요': '✓「{name}」を登録 · run で起動してください',
     '운영체제': 'OS', 'ARM 32비트': 'ARM 32ビット',
     'CPU를 모르면 대상 머신에서 uname -m을 실행하세요. aarch64는 ARM64(라즈베리파이), armv7l은 ARM 32비트(32비트 라즈베리파이 OS)입니다.':
@@ -407,7 +409,7 @@ const I18N = {
     'CPU (전체 코어 기준)': 'CPU (全コア基準)', '메모리 합계': 'メモリ合計',
     '추가된 Docker가 없습니다': '追加された Docker がありません',
     '오른쪽 위 "Docker 추가"에서 Docker가 감지된 호스트를 골라 추가하세요.': '右上の「Docker 追加」から、Docker が検出されたホストを選んで追加してください。',
-    '← Docker 전체': '← Docker 一覧', 'Docker 추가': 'Docker 追加', '제거': '外す',
+    '← Docker 전체': '← Docker 一覧', 'Docker 추가': 'Docker 追加', 'Docker 화면으로': 'Docker 画面へ', '제거': '外す',
     '"{name}"의 Docker 수집을 멈추고 목록에서 뺄까요?\n지금까지의 컨테이너 기록은 남습니다.':
       '「{name}」の Docker 収集を止めて一覧から外しますか？\nこれまでのコンテナの履歴は残ります。',
     '실행 {a} / 전체 {b}': '実行 {a} / 全 {b}', '오프라인': 'オフライン', 'CPU {cpu} · 메모리 {mem}': 'CPU {cpu} · メモリ {mem}',

@@ -107,15 +107,17 @@ async function api(method, path, body, signal) {
 }
 
 const fmt = {
-  pct: v => v == null ? '–' : `${v.toFixed(v < 10 ? 1 : 0)}%`,
+  // One decimal below 10; 9.96 is "10", not "10.0" (see room).
+  pct: v => v == null ? '–' : `${v.toFixed(v < 9.95 ? 1 : 0)}%`,
   bytes(b) {
     if (b == null) return '–';
     const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
     let i = 0;
     while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
-    return `${b.toFixed(b < 10 && i > 0 ? 1 : 0)} ${u[i]}`;
+    return `${b.toFixed(b < 9.95 && i > 0 ? 1 : 0)} ${u[i]}`;
   },
   rate: b => b == null ? '–' : `${fmt.bytes(b)}/s`,
+  num: v => v.toFixed(v < 9.995 ? 2 : 1), // "0.12", "9.99", "12.3": the same width
   // ℃ (one character): the coding font draws ° full width, so "40°C" read "40 ° C".
   temp: c => c == null ? '–' : `${c.toFixed(0)}℃`,
   watts: w => w == null ? '–' : `${w.toFixed(1)} W`,
@@ -131,12 +133,19 @@ const fmt = {
   osLabel: os => ({ linux: 'Linux', darwin: 'macOS', windows: 'Windows', synology: 'Synology' }[os] || os || ''),
 };
 
+// room pads a number to the longest text of its format. Numbers that change
+// every second always take that room, so that nothing beside them moves: in a
+// line of text by these spaces (white-space: pre), in a table by the least
+// width of the column (td.w4 … in app.css).
+const LONGEST = new Map([[fmt.pct, '100%'], [fmt.bytes, '1023 KB'], [fmt.rate, '1023 KB/s'], [fmt.temp, '100℃'], [fmt.watts, '999.9 W']]);
+const room = (f, v) => f(v).padStart(LONGEST.get(f)?.length ?? 0);
+
 // Container CPU arrives like `docker stats` (one core = 100 %); it is shown as
 // a share of the whole host (all cores = 100 %).
 const cpuShare = (v, threads) => v == null ? null : threads ? v / threads : v;
 const tbl = (...kids) => h('div', { class: 'table-wrap' }, h('table', {}, ...kids));
 const pctAxis = v => v == null ? '–' : `${v.toFixed(0)}%`;
-const memPct = (used, total) => total ? used / total * 100 : null;
+const memPct = (used, total) => total && used != null ? used / total * 100 : null; // no reading yet: a server that has just started
 const level = p => p == null ? '' : p >= 90 ? 'crit' : p >= 75 ? 'warn' : '';
 
 function meter(label) {
@@ -543,6 +552,7 @@ function pageOverview(type) {
     h('div', { class: 'page-head' },
       h('h1', { text: kind ? kind.title : t('전체 호스트') }), h('span', { class: 'spacer' }),
       type !== 'physical' ? h('button', { class: type === 'synology' ? 'btn primary' : 'btn', text: t('Synology NAS 추가'), onclick: () => openNASModal() }) : null,
+      !kind ? h('button', { class: 'btn', text: t('Docker 추가'), onclick: openDockerModal }) : null,
       type !== 'synology' ? h('button', { class: 'btn primary', text: t('호스트 추가'), onclick: openEnrollModal }) : null),
     summary, empty, grid,
   );
@@ -677,8 +687,8 @@ function hostCard(id) {
       disk.set(x.disk_pct, fmt.pct(x.disk_pct));
 
       const on = x.online;
-      setRow(fNet, on, `↓ ${fmt.rate(x.net_rx)}`, `↑ ${fmt.rate(x.net_tx)}`);
-      setRow(fIO, on, `R ${fmt.rate(x.disk_r)}`, `W ${fmt.rate(x.disk_w)}`);
+      setRow(fNet, on, `↓ ${room(fmt.rate, x.net_rx)}`, `↑ ${room(fmt.rate, x.net_tx)}`);
+      setRow(fIO, on, `R ${room(fmt.rate, x.disk_r)}`, `W ${room(fmt.rate, x.disk_w)}`);
       setRow(fTemp, on && x.temp != null, fmt.temp(x.temp));
       setRow(fPower, on && x.power != null, fmt.watts(x.power));
       setRow(fCtr, on && !!x.docker_on, t('{a} / {b} 실행', { a: x.ctr_running, b: x.ctr_total }));
@@ -835,20 +845,41 @@ async function copyText(text) {
 
 async function openEnrollModal() {
   const gen = renderGen;
-  let tok;
-  try { tok = await api('POST', '/api/enroll-tokens'); }
+  let tok, before;
+  try { [tok, before] = await Promise.all([api('POST', '/api/enroll-tokens'), api('GET', '/api/hosts')]); }
   catch (e) { notice(e.message); return; }
   if (stale(gen) || modalEl) return; // the user has gone on meanwhile
 
   const status = h('p', { class: 'muted', text: t('에이전트 연결을 기다리는 중…') });
-  const knownIds = new Set();
-  let first = true;
+  // The new machine runs Docker: its containers can be added right here.
+  const dockerText = h('span', { role: 'status' }), dockerBtn = h('button', { class: 'btn small', type: 'button' });
+  const dockerRow = h('p', { class: 'offer', hidden: true }, dockerText, dockerBtn);
+  function offerDocker(x) {
+    if (!dockerRow.hidden || !x.docker || x.docker_on) return;
+    dockerRow.hidden = false;
+    dockerText.textContent = t('이 기기에 Docker가 있습니다.');
+    dockerBtn.textContent = t('컨테이너도 보기');
+    dockerBtn.onclick = async () => {
+      dockerBtn.disabled = true;
+      try {
+        await api('PUT', `/api/hosts/${x.id}/docker`, { enabled: true });
+        dockerText.textContent = t('✓ 컨테이너도 수집합니다.');
+        dockerBtn.textContent = t('Docker 화면으로');
+        dockerBtn.onclick = e => { if (e.detail < 2) go('/docker'); }; // not the second half of a double click
+      } catch (e) { dockerText.textContent = e.message; }
+      dockerBtn.disabled = false;
+      if (document.activeElement === document.body) dockerBtn.focus(); // a disabled button loses it
+    };
+  }
+  const knownIds = new Set(before.map(x => x.id));
+  let newId = null; // the first one that comes: this window is about one machine
   const watchNewHost = hosts => {
-    if (first) { hosts.forEach(x => knownIds.add(x.id)); first = false; return; }
-    const added = hosts.find(x => !knownIds.has(x.id));
+    const added = hosts.find(x => newId ? x.id === newId : !knownIds.has(x.id));
     if (added) {
+      newId = added.id;
       status.className = '';
       status.textContent = t(added.online ? '✓ "{name}" 등록됨 · 수신 중' : '✓ "{name}" 등록됨 · 이제 run을 실행하세요', { name: added.name });
+      offerDocker(added);
     }
   };
   // The agent files, by system and processor.
@@ -920,7 +951,7 @@ async function openEnrollModal() {
       cmd, note,
       h('p', { class: 'faint' }, t('에이전트는 수집 포트 '), h('b', { text: tok.server }),
         t('로 접속합니다. 이 포트는 대상 머신에서 열려 있어야 합니다.')),
-      status,
+      status, dockerRow,
       h('div', { class: 'actions' },
         copyMsg,
         h('button', { class: 'btn', type: 'button', text: t('닫기'), onclick: closeModal }),
@@ -1194,8 +1225,10 @@ function statTiles(defs) {
     set(k, main, small) {
       const x = tiles[k];
       if (x.main.nodeValue !== main) x.main.nodeValue = main;
-      showEl(x.small, !!small);
-      if (small) setText(x.small, small);
+      // A line that has been there keeps its height while there is nothing to
+      // say, or everything below would jump.
+      if (small) showEl(x.small, true);
+      setText(x.small, small || '\u00a0');
     },
   };
 }
@@ -1328,7 +1361,7 @@ async function pageHost(id) {
       if (t.bar.className !== cls) t.bar.className = cls;
     });
     for (const g of groupAvg) setText(g.avg, fmt.pct(g.idx.reduce((a, i) => a + cores[i], 0) / g.idx.length));
-    setText(coresAvg, cores.length ? t('{n}스레드 평균 {p}', { n: cores.length, p: fmt.pct(cores.reduce((a, b) => a + b, 0) / cores.length) }) : '');
+    setText(coresAvg, cores.length ? t('{n}스레드 평균 {p}', { n: cores.length, p: room(fmt.pct, cores.reduce((a, b) => a + b, 0) / cores.length) }) : '');
   }
   const diskBody = h('tbody');
   const nicBody = h('tbody');
@@ -1452,8 +1485,8 @@ async function pageHost(id) {
     const s = d.sample;
     const sv = stats.set;
     sv('cpu', s ? fmt.pct(s.cpu) : '–', s?.mhz ? `${(s.mhz / 1000).toFixed(2)} GHz` : '');
-    sv('mem', s ? fmt.pct(memPct(s.mem_used, memTotal)) : '–', s ? `${fmt.bytes(s.mem_used)} / ${fmt.bytes(memTotal)}` : '');
-    sv('load', s?.load ? s.load[0].toFixed(2) : '–', s?.load ? `${s.load[1].toFixed(2)} · ${s.load[2].toFixed(2)}` : '');
+    sv('mem', s ? fmt.pct(memPct(s.mem_used, memTotal)) : '–', s ? `${fmt.bytes(s.mem_used).padEnd(6)} / ${fmt.bytes(memTotal)}` : '');
+    sv('load', s?.load ? fmt.num(s.load[0]) : '–', s?.load ? `${fmt.num(s.load[1])} · ${fmt.num(s.load[2])}` : '');
     sv('temp', fmt.temp(s?.temp_cpu));
     sv('net', s ? `↓ ${fmt.rate(s.net_rx)}` : '–', s ? `↑ ${fmt.rate(s.net_tx)}` : '');
     sv('disk', s ? `R ${fmt.rate(s.disk_r)}` : '–', s ? `W ${fmt.rate(s.disk_w)}` : '');
@@ -1469,7 +1502,7 @@ async function pageHost(id) {
     showEl(box('load'), !!s?.load);
     for (const c of Object.values(charts)) {
       const last = { cpu: s && fmt.pct(s.cpu), mem: s && fmt.pct(memPct(s.mem_used, memTotal)),
-        net: s && `↓${fmt.rate(s.net_rx)} ↑${fmt.rate(s.net_tx)}`, disk: s && `R ${fmt.rate(s.disk_r)} W ${fmt.rate(s.disk_w)}`,
+        net: s && `↓${room(fmt.rate, s.net_rx)} ↑${room(fmt.rate, s.net_tx)}`, disk: s && `R ${room(fmt.rate, s.disk_r)} W ${room(fmt.rate, s.disk_w)}`,
         temp: s && fmt.temp(s.temp_cpu), power: s && fmt.watts(s.power_w) }[c.key];
       setText(c.now, range === 'live' && last ? last : '');
     }
@@ -1485,7 +1518,7 @@ async function pageHost(id) {
       // A NAS also reports the state of the volume itself.
       const state = x.problem || x.note;
       return [x.mount, state ? [`${tServer(x.mount)} · ${tServer(state)}`, `mount ${x.problem ? 'crit' : 'warn'}`] : [x.mount, 'mount'], [x.device, 'muted fit hide-sm', x.device], [x.fs, 'muted hide-sm'],
-        [x.total ? fmt.bytes(x.used) : '–', 'r num'], [x.total ? fmt.bytes(x.total) : '–', 'r num'], [x.total ? fmt.pct(p) : '–', `r num ${level(p)}`.trim()]];
+        [x.total ? fmt.bytes(x.used) : '–', 'r num w7'], [x.total ? fmt.bytes(x.total) : '–', 'r num w7'], [x.total ? fmt.pct(p) : '–', `r num w4 ${level(p)}`.trim()]];
     }));
 
     const rates = new Map((s?.nics || []).map(n => [n.name, n]));
@@ -1496,7 +1529,7 @@ async function pageHost(id) {
       const r = rates.get(n.name);
       const addr = n.addrs.filter(a => !a.startsWith('fe80')).join(', ') || (n.mac || '');
       return [n.name, n.name + (n.speed_mbps ? ` (${n.speed_mbps >= 1000 ? n.speed_mbps / 1000 + 'G' : n.speed_mbps + 'M'})` : ''),
-        [addr, 'muted fit', addr], [r ? fmt.rate(r.rx) : '', 'r num'], [r ? fmt.rate(r.tx) : '', 'r num']];
+        [addr, 'muted fit', addr], [r ? fmt.rate(r.rx) : '', 'r num w9'], [r ? fmt.rate(r.tx) : '', 'r num w9']];
     }));
 
     const sensors = [...(s?.temps || []).map(x => [tServer(x.label), fmt.temp(x.c)]), ...(s?.fans || []).map(f => [tServer(f.label), `${f.rpm} RPM`])];
@@ -1505,9 +1538,9 @@ async function pageHost(id) {
 
     const gpus = s?.gpus || [];
     showEl(gpuPanel, gpus.length > 0);
-    syncRows(gpuBody, gpus.map(g => [g.name, g.name, [fmt.pct(g.util), 'r num'],
-      [g.mem_total ? `${fmt.bytes(g.mem_used)} / ${fmt.bytes(g.mem_total)}` : '–', 'r num'],
-      [fmt.temp(g.temp), 'r num'], [fmt.watts(g.power_w), 'r num']]));
+    syncRows(gpuBody, gpus.map(g => [g.name, g.name, [fmt.pct(g.util), 'r num w4'],
+      [g.mem_total ? `${room(fmt.bytes, g.mem_used)} / ${fmt.bytes(g.mem_total)}` : '–', 'r num'],
+      [fmt.temp(g.temp), 'r num w5'], [fmt.watts(g.power_w), 'r num w7']]));
 
     const smart = d.smart || [];
     showEl(smartPanel, smart.length > 0);
@@ -1647,7 +1680,11 @@ function containerTable(hostId) {
   const rows = new Map();
   // Sortable headers hold a button, so they work from the keyboard too.
   // Narrower windows give up the least useful columns first.
-  const hide = { image: 'hide-md', cpu_t: 'hide-md', mem_t: 'hide-lg', net: 'hide-sm', blk: 'blk hide-sm', pids: 'hide-sm' };
+  const hide = { image: 'hide-md', cpu_t: 'hide-sp', mem_t: 'hide-lg', net: 'hide-sm', blk: 'blk hide-sm', pids: 'hide-sm' };
+  // Live columns are as wide as their longest text (a pair: "a / b"), so the
+  // table holds still while the numbers change.
+  const wide = { cpu: 'w4', net: 'w21', blk: 'w21', pids: 'w4' }; // memory: span.used
+  const pair = (a, b) => `${room(fmt.rate, a)} / ${room(fmt.rate, b)}`;
   const head = h('tr', {}, cols.map(([k, label, num, noSort]) => h('th', { class: `${num ? 'r' : ''} ${hide[k] || ''}`.trim(), 'data-k': k },
     noSort ? label : h('button', {
       type: 'button', class: 'sort', text: label,
@@ -1684,15 +1721,15 @@ function containerTable(hostId) {
   function row(name) {
     let r = rows.get(name);
     if (r) return r;
-    const cells = cols.map(([k, , num]) => h('td', { class: `${num ? 'r num' : ''} ${hide[k] || ''}`.trim() }));
+    const cells = cols.map(([k, , num]) => h('td', { class: [num && 'r num', wide[k], hide[k]].filter(Boolean).join(' ') }));
     const link = h('a', { href: ctrHref(hostId, name), 'data-link': true, text: name });
     cells[0].append(link);
     cells[1].className = 'fit muted hide-md';
-    const memUsed = document.createTextNode(''), memLimit = h('span', { class: 'hide-sm' }); // phones: no room for the limit
+    const memUsed = h('span', { class: 'used' }), memLimit = h('span', { class: 'hide-sm' }); // phones: no room for the limit
     cells[5].append(memUsed, memLimit);
     const cpuSpark = sparkline('--c1'), memSpark = sparkline('--c2');
     cells[4].append(cpuSpark.el); cells[6].append(memSpark.el);
-    cells[4].className = 'spark-cell hide-md'; cells[6].className = 'spark-cell hide-lg';
+    cells[4].className = 'spark-cell hide-sp'; cells[6].className = 'spark-cell hide-lg';
     const tr = h('tr', { class: 'clickable', onclick: e => { if (!e.target.closest('a')) go(ctrHref(hostId, name)); } }, cells);
     r = { tr, cells, cpuSpark, memSpark, memUsed, memLimit };
     rows.set(name, r);
@@ -1735,11 +1772,10 @@ function containerTable(hostId) {
       const stCls = run ? 'state-running' : 'state-other';
       if (t[2].className !== stCls) t[2].className = stCls;
       setText(t[3], val(() => fmt.pct(cpuShare(c.cpu, threads))));
-      const used = val(() => fmt.bytes(c.mem_used));
-      if (r.memUsed.nodeValue !== used) r.memUsed.nodeValue = used;
-      setText(r.memLimit, run && !c.partial && c.mem_limit && c.mem_limit < memTotal ? ` / ${fmt.bytes(c.mem_limit)}` : '');
-      setText(t[7], val(() => `${fmt.rate(c.net_rx)} / ${fmt.rate(c.net_tx)}`));
-      setText(t[8], val(() => `${fmt.rate(c.blk_r)} / ${fmt.rate(c.blk_w)}`));
+      setText(r.memUsed, val(() => fmt.bytes(c.mem_used)));
+      if (!run || !c.partial) setText(r.memLimit, run && c.mem_limit && c.mem_limit < memTotal ? ` / ${fmt.bytes(c.mem_limit)}` : '');
+      setText(t[7], val(() => pair(c.net_rx, c.net_tx)));
+      setText(t[8], val(() => pair(c.blk_r, c.blk_w)));
       setText(t[9], val(() => String(c.pids || '')));
       const x = hist.get(c.name) || { cpu: [], mem: [] };
       r.cpuSpark.draw(run ? x.cpu.map(v => cpuShare(v, threads)) : [], 5);
@@ -1834,7 +1870,8 @@ function pageDocker(only) {
       p.dot.classList.toggle('on', x.online);
       setText(p.name, x.name);
       setText(p.count, x.online ? t('실행 {a} / 전체 {b}', { a: running.length, b: x.containers.length }) : t('오프라인'));
-      setText(p.use, x.online && running.length ? t('CPU {cpu} · 메모리 {mem}', { cpu: fmt.pct(cpuShare(hc, x.threads)), mem: fmt.bytes(hm) }) + (x.mem_total ? ` (${fmt.pct(memPct(hm, x.mem_total))})` : '') : '');
+      setText(p.use, x.online && running.length ? t('CPU {cpu} · 메모리 {mem}', { cpu: room(fmt.pct, cpuShare(hc, x.threads)), mem: room(fmt.bytes, hm) })
+        + (x.mem_total ? ` (${fmt.pct(memPct(hm, x.mem_total))})`.padStart(7) : '') : '');
       setText(p.err, tServer(x.docker_err) || '');
       p.table.update(x.containers, x.ts, x.mem_total, x.threads);
       if (list.children[i] !== p.el) list.insertBefore(p.el, list.children[i] || null);
@@ -1889,6 +1926,7 @@ async function openDockerModal() {
       h('p', { class: 'muted', text: t('컨테이너를 볼 호스트를 고르세요. 에이전트가 Docker를 감지한 호스트만 추가할 수 있습니다. 추가하면 몇 초 안에 수집을 시작하고, 따로 설치하거나 포트를 열 필요는 없습니다.') }),
       agents.length ? tbl(h('tbody'), body) : h('div', { class: 'empty' }, t('에이전트를 설치한 호스트가 없습니다. 먼저 "호스트 추가"로 연결하세요.')),
       h('div', { class: 'actions' }, err,
+        location.pathname !== '/docker' ? h('button', { class: 'btn', text: t('Docker 화면으로'), onclick: () => go('/docker') }) : null,
         h('button', { class: 'btn', text: t('닫기'), onclick: closeModal }))));
 }
 
@@ -2031,13 +2069,13 @@ async function pageContainer(id, name) {
 
     const sv = stats.set;
     const limit = c?.mem_limit && c.mem_limit < memTotal ? c.mem_limit : memTotal;
-    sv('cpu', known ? fmt.pct(cpuShare(c.cpu, threads)) : '–', known && threads ? t('{n}코어 중 {u}코어 사용', { n: threads, u: (c.cpu / 100).toFixed(2) }) : '');
-    sv('mem', known ? fmt.bytes(c.mem_used) : '–', known && limit ? `${fmt.pct(memPct(c.mem_used, limit))} / ${fmt.bytes(limit)}` : '');
+    sv('cpu', known ? fmt.pct(cpuShare(c.cpu, threads)) : '–', known && threads ? t('{n}코어 중 {u}코어 사용', { n: threads, u: fmt.num(c.cpu / 100) }) : '');
+    sv('mem', known ? fmt.bytes(c.mem_used) : '–', known && limit ? `${fmt.pct(memPct(c.mem_used, limit)).padEnd(4)} / ${fmt.bytes(limit)}` : '');
     sv('net', known ? `↓ ${fmt.rate(c.net_rx)}` : '–', known ? `↑ ${fmt.rate(c.net_tx)}` : '');
     sv('blk', known ? `R ${fmt.rate(c.blk_r)}` : '–', known ? `W ${fmt.rate(c.blk_w)}` : '');
     sv('pids', known && c.pids ? String(c.pids) : '–');
     const now = { cpu: known && fmt.pct(cpuShare(c.cpu, threads)), mem: known && fmt.bytes(c.mem_used),
-      net: known && `↓${fmt.rate(c.net_rx)} ↑${fmt.rate(c.net_tx)}`, blk: known && `R ${fmt.rate(c.blk_r)} W ${fmt.rate(c.blk_w)}`,
+      net: known && `↓${room(fmt.rate, c.net_rx)} ↑${room(fmt.rate, c.net_tx)}`, blk: known && `R ${room(fmt.rate, c.blk_r)} W ${room(fmt.rate, c.blk_w)}`,
       pids: known && c.pids ? String(c.pids) : '' };
     for (const [k, ch] of Object.entries(charts)) setText(ch.now, range === 'live' && now[k] ? now[k] : '');
 
@@ -2281,9 +2319,20 @@ async function pageDashboard(id) {
   const autoTitle = w => w.title || (w.targets.length === 1 ? `${targetName(w.targets[0])} · ${DASH_METRICS[w.metric].label}` : DASH_METRICS[w.metric].label);
 
   // ---- widgets
+  // memoryOf is what a target uses and how much it may use: a container up to
+  // its limit, or like the host all there is.
+  function memoryOf(x) {
+    const hx = hostsById.get(x.host);
+    if (!x.ctr) return { used: hx.mem_used, total: hx.mem_total };
+    const d = dockerById.get(x.host), c = d.containers.find(c => c.name === x.ctr);
+    const all = d.mem_total || hx.mem_total;
+    return { used: c.mem_used, total: c.mem_limit && c.mem_limit < all ? c.mem_limit : all };
+  }
+
   function tileWidget(w) {
     const x = w.targets[0];
-    const k = h('div', { class: 'k' }), v = h('div', { class: 'v num' }), sub = h('div', { class: 'sub' });
+    const main = h('span'), of = h('small', { hidden: true });
+    const k = h('div', { class: 'k' }), v = h('div', { class: 'v num' }, main, of), sub = h('div', { class: 'sub' });
     const box = h('div', { class: 'dash-tile' }, k, v, sub);
     const f = metricFmt(w.metric, !!x.ctr);
     return {
@@ -2291,8 +2340,14 @@ async function pageDashboard(id) {
       update() {
         setText(k, autoTitle(w));
         const val = currentValue(w.metric, x), hx = hostsById.get(x.host);
-        setText(v, f(val));
-        setText(sub, !hx ? tServer(DELETED_HOST) : !hx.online ? t('오프라인 · {ago}', { ago: fmt.ago(hx.last_seen) }) : w.title ? targetName(x) : '');
+        // Memory: how much of how much. A percentage alone does not say the size.
+        const m = w.metric === 'mem' && val != null ? memoryOf(x) : null;
+        setText(main, m ? fmt.bytes(m.used) : f(val));
+        main.classList.toggle('used', !!m);
+        showEl(of, !!m?.total);
+        if (m?.total) setText(of, ` / ${fmt.bytes(m.total)}`);
+        setText(sub, !hx ? tServer(DELETED_HOST) : !hx.online ? t('오프라인 · {ago}', { ago: fmt.ago(hx.last_seen) })
+          : [m?.total && fmt.pct(memPct(m.used, m.total)).padEnd(4), w.title && targetName(x)].filter(Boolean).join(' · '));
         const lv = w.metric === 'cpu' || (w.metric === 'mem' && !x.ctr) ? level(val) : w.metric === 'temp' && val != null ? (val >= 85 ? 'crit' : val >= 75 ? 'warn' : '') : '';
         box.classList.toggle('warn', lv === 'warn');
         box.classList.toggle('crit', lv === 'crit');
@@ -2343,7 +2398,7 @@ async function pageDashboard(id) {
         if (w.range === 'live') {
           c.set(joinTables(w.targets.map(x => { const b = bufs.get(tKey(x)); return b ? [b.ts, b[w.metric]] : [[], []]; })));
         }
-        setText(now, !many && w.range === 'live' ? yFmt(currentValue(w.metric, w.targets[0])) : '');
+        setText(now, !many && w.range === 'live' ? room(yFmt, currentValue(w.metric, w.targets[0])) : '');
       },
     };
   }
