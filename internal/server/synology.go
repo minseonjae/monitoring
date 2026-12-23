@@ -1077,8 +1077,10 @@ func (r *nasRequest) normalize() error {
 	return nil
 }
 
-// check connects with the given settings and returns DSM's own name.
-// A self-signed certificate without an accepted pin returns errUntrusted.
+// check connects with the given settings and returns DSM's own name. An
+// untrusted certificate that is not the accepted one (r.Pin) returns
+// errUntrusted: also when the NAS has a new one, so that the user can compare
+// its fingerprint and accept it.
 func (r *nasRequest) check(ctx context.Context) (string, error) {
 	trusted, fp, err := probeTLS(ctx, r.URL)
 	if err != nil {
@@ -1086,11 +1088,8 @@ func (r *nasRequest) check(ctx context.Context) (string, error) {
 	}
 	pin := ""
 	if !trusted {
-		if r.Pin == "" {
-			return "", &errUntrusted{fingerprint: fp}
-		}
 		if subtle.ConstantTimeCompare([]byte(r.Pin), []byte(fp)) != 1 {
-			return "", fmt.Errorf("확인하신 지문과 NAS 인증서가 다릅니다 (현재 %s)", fp)
+			return "", &errUntrusted{fingerprint: fp}
 		}
 		pin = fp
 	}

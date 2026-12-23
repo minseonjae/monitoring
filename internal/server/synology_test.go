@@ -22,6 +22,7 @@ import (
 // fakeDSM imitates the DSM Web API calls the poller makes.
 type fakeDSM struct {
 	mu        sync.Mutex
+	calls     int
 	logins    int
 	expireOne atomic.Bool // next utilization call reports an expired session
 	sid       string
@@ -31,6 +32,7 @@ type fakeDSM struct {
 func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls++
 	if strings.Contains(r.URL.RawQuery, "passwd") {
 		f.leaked = true
 	}
@@ -123,9 +125,17 @@ func TestSynology(t *testing.T) {
 		t.Fatalf("want 409 with fingerprint, got %d %v", rec.Code, out)
 	}
 	fp := out["fingerprint"]
+	// Not the one accepted before (the NAS has a new one): the same question,
+	// with the new fingerprint. Until then nothing is sent to the NAS.
 	req["pin"] = strings.Repeat("0", 64)
-	if rec, _ := add(req); rec.Code != http.StatusBadGateway {
-		t.Fatalf("wrong pin accepted: %d", rec.Code)
+	if rec, out := add(req); rec.Code != http.StatusConflict || out["fingerprint"] != fp {
+		t.Fatalf("wrong pin: %d %v", rec.Code, out)
+	}
+	dsm.mu.Lock()
+	calls := dsm.calls
+	dsm.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("%d requests before the certificate was accepted", calls)
 	}
 	req["pin"], req["password"] = fp, "wrong"
 	if rec, out := add(req); rec.Code != http.StatusBadGateway || !strings.Contains(out["error"], "비밀번호") {

@@ -93,14 +93,16 @@ async function api(method, path, body, signal) {
     opt.headers['Content-Type'] = 'application/json';
     opt.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opt);
+  let res;
+  try { res = await fetch(path, opt); }
+  catch (e) { throw Object.assign(new Error(t('서버에 연결할 수 없습니다: {e}', { e: e.message })), { cause: e }); } // the browser's words are English
   let data = null;
   try { data = await res.json(); } catch (_) { /* empty body */ }
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
     go('/login');
     throw new Error(t('로그인이 필요합니다'));
   }
-  if (!res.ok) throw new Error(tServer(data && data.error) || t('요청 실패 ({n})', { n: res.status }));
+  if (!res.ok) throw Object.assign(new Error(tServer(data && data.error) || t('요청 실패 ({n})', { n: res.status })), { status: res.status, data });
   return data;
 }
 
@@ -220,11 +222,14 @@ function syncPrefs() { prefWidgets.forEach(fn => fn()); }
 
 const prefsCompact = () => h('div', { class: 'prefs' }, langSelect(), themeButton());
 
-// Charts take their colours when they are built: rebuild pages that have them.
+// Charts take their colours when they are built. A page that has some builds
+// them again (recolor): its range, an edit or an open dialog survives that.
+let recolor = null;
 themeListeners.push(() => {
   colorCache.clear(); // sparklines pick up the new palette on their next draw
   syncPrefs();
-  if (me && (location.pathname.startsWith('/hosts/') || location.pathname.startsWith('/dashboards/'))) render();
+  if (recolor) recolor();
+  else if (me && (location.pathname.startsWith('/hosts/') || location.pathname.startsWith('/dashboards/'))) render();
 });
 
 for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
@@ -258,6 +263,7 @@ document.addEventListener('click', e => {
 async function render() {
   const gen = ++renderGen;
   if (teardown) { teardown(); teardown = null; }
+  recolor = null;
   $live.hidden = true; // shown again by openStream
   hideStale(); lastData = 0;
   closeModal();
@@ -271,7 +277,7 @@ async function render() {
     try { st = await api('GET', '/api/auth/state', undefined, AbortSignal.timeout?.(10000)); }
     catch (e) {
       if (stale(gen)) return;
-      $app.replaceChildren(h('div', { class: 'empty', text: t('서버에 연결할 수 없습니다: {e}', { e: e.message }) }));
+      $app.replaceChildren(h('div', { class: 'empty', text: t('서버에 연결할 수 없습니다: {e}', { e: (e.cause || e).message }) }));
       await new Promise(r => setTimeout(r, 3000));
     }
     if (stale(gen)) return;
@@ -828,9 +834,11 @@ async function copyText(text) {
 }
 
 async function openEnrollModal() {
+  const gen = renderGen;
   let tok;
   try { tok = await api('POST', '/api/enroll-tokens'); }
   catch (e) { notice(e.message); return; }
+  if (stale(gen) || modalEl) return; // the user has gone on meanwhile
 
   const status = h('p', { class: 'muted', text: t('에이전트 연결을 기다리는 중…') });
   const knownIds = new Set();
@@ -925,6 +933,7 @@ async function openEnrollModal() {
 
 // openNASModal adds a Synology NAS (hostId empty) or edits its connection.
 async function openNASModal(hostId) {
+  const gen = renderGen;
   const url = h('input', { type: 'text', placeholder: 'https://nas.lan:5001', autocomplete: 'off' });
   // http:// sends the DSM admin password in clear text over the network.
   const httpWarn = h('div', { class: 'field-hint crit', hidden: true,
@@ -939,36 +948,46 @@ async function openNASModal(hostId) {
   if (hostId) {
     try { const cur = await api('GET', `/api/nas/${hostId}`); url.value = cur.url; url.dispatchEvent(new Event('input')); user.value = cur.username; pin = cur.pin; }
     catch (e) { notice(e.message); return; }
+    if (stale(gen) || modalEl) return;
+  }
+  // The server may take 30 s to check the NAS: closing the dialog ends that.
+  const check = new AbortController();
+  // showPin shows a certificate that no authority vouches for, or that is not
+  // the one accepted before, and lets the user accept it.
+  function showPin(fingerprint) {
+    pinBox.hidden = false;
+    pinBox.replaceChildren(
+      h('p', {}, pin ? h('b', { text: `${t('전에 확인한 인증서와 다릅니다.')} ` }) : null,
+        t('이 NAS는 자체 서명 인증서를 씁니다. DSM '), h('b', { text: t('제어판 → 보안 → 인증서') }),
+        t('에서 지문(SHA-256)이 같은지 확인한 뒤 신뢰하세요. 이후로는 이 인증서만 허용합니다.')),
+      h('div', { class: 'code', text: fingerprint.match(/../g).join(':') }),
+      h('button', { class: 'btn', type: 'button', text: t('이 인증서를 신뢰하고 계속'), onclick: () => { pin = fingerprint; form.requestSubmit(); } }));
+    pinBox.scrollIntoView({ block: 'nearest' }); // in a low window it is below the visible part
   }
   const form = h('form', {
     class: 'modal',
     async onsubmit(e) {
       e.preventDefault();
+      if (btn.disabled) return; // a check is running
+      // The certificate stays in view meanwhile: without it the dialog gets
+      // shorter, and the second half of a double click lands beside it.
+      const buttons = [btn, ...pinBox.querySelectorAll('button')];
+      const busy = on => {
+        for (const b of buttons) b.disabled = on;
+        btn.textContent = on ? t('연결 확인 중…') : hostId ? t('저장') : t('추가');
+      };
       err.textContent = '';
-      btn.disabled = true;
-      btn.textContent = t('연결 확인 중…');
+      busy(true);
       try {
         const body = { url: url.value.trim(), username: user.value.trim(), password: pass.value, pin };
-        const res = await fetch(hostId ? `/api/nas/${hostId}` : '/api/nas', {
-          method: hostId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 409 && data.fingerprint) {
-          // Self-signed certificate: show it and let the user accept it.
-          pinBox.hidden = false;
-          pinBox.replaceChildren(
-            h('p', {}, t('이 NAS는 자체 서명 인증서를 씁니다. DSM '), h('b', { text: t('제어판 → 보안 → 인증서') }),
-              t('에서 지문(SHA-256)이 같은지 확인한 뒤 신뢰하세요. 이후로는 이 인증서만 허용합니다.')),
-            h('div', { class: 'code', text: data.fingerprint.match(/../g).join(':') }),
-            h('button', { class: 'btn', type: 'button', text: t('이 인증서를 신뢰하고 계속'), onclick: () => { pin = data.fingerprint; pinBox.hidden = true; form.requestSubmit(); } }));
-          pinBox.scrollIntoView({ block: 'nearest' }); // in a low window it is below the visible part
-          return;
-        }
-        if (!res.ok) throw new Error(tServer(data.error) || t('요청 실패 ({n})', { n: res.status }));
+        const data = await api(hostId ? 'PUT' : 'POST', hostId ? `/api/nas/${hostId}` : '/api/nas', body, check.signal);
         closeModal();
         if (!hostId) go(`/hosts/${data.id}`);
-      } catch (ex) { err.textContent = ex.message; }
-      finally { btn.disabled = false; btn.textContent = hostId ? t('저장') : t('추가'); }
+      } catch (ex) {
+        pinBox.hidden = true;
+        if (ex.status === 409 && ex.data?.fingerprint) showPin(ex.data.fingerprint);
+        else err.textContent = ex.message;
+      } finally { busy(false); }
     },
   },
     h('h1', { text: hostId ? t('NAS 연결 수정') : t('Synology NAS 추가') }),
@@ -981,6 +1000,7 @@ async function openNASModal(hostId) {
       h('button', { class: 'btn', type: 'button', text: t('취소'), onclick: closeModal }), btn),
   );
   showModal(form);
+  modalEl.addEventListener('closed', () => check.abort());
   (hostId ? pass : url).focus();
 }
 
@@ -1109,7 +1129,13 @@ function makeChart(el, series, yFmt, yRange) {
   const opts = {
     width: el.clientWidth || 400,
     height: 180,
-    cursor: { drag: { x: false, y: false }, points: { size: 6 } }, // otherwise the size of the lone dots
+    cursor: {
+      drag: { x: false, y: false },
+      points: { size: 6 }, // otherwise the size of the lone dots
+      // A host without a point at this time (joinTables) shows its nearest one, but none from far
+      // away: 20 px, or 10 s, the time between two samples while nobody is watching.
+      hover: { prox: (u, i, idx) => u.data[i][idx] === undefined ? Math.max(20, u.valToPos(u.scales.x.min + 10, 'x')) : null },
+    },
     legend: { live: true },
     hooks: { setCursor: [u => box?.classList.toggle('pointing', u.cursor.idx != null)] },
     scales: { x: { time: true }, y: Array.isArray(yRange) ? { range: yRange } : { range: (u, min, max) => [0, Math.max(max, floor) * 1.1] } },
@@ -1507,6 +1533,7 @@ async function pageHost(id) {
 
   renderDetail(detail);
   setRange('live');
+  recolor = () => { rebuildCharts(charts); refreshCharts(); };
   const close = openStream(id, {
     host: renderDetail,
     gone: () => go('/'),
@@ -1825,9 +1852,11 @@ function pageDocker(only) {
 
 // openDockerModal lists agent hosts: ones with a Docker socket can be added.
 async function openDockerModal() {
+  const gen = renderGen;
   let hosts;
   try { hosts = await api('GET', '/api/hosts'); }
   catch (e) { notice(e.message); return; }
+  if (stale(gen) || modalEl) return;
   const agents = hosts.filter(x => x.source !== 'synology');
   const rank = x => x.docker_on ? 2 : x.docker ? 0 : 1;
   agents.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -1861,6 +1890,11 @@ async function openDockerModal() {
       agents.length ? tbl(h('tbody'), body) : h('div', { class: 'empty' }, t('에이전트를 설치한 호스트가 없습니다. 먼저 "호스트 추가"로 연결하세요.')),
       h('div', { class: 'actions' }, err,
         h('button', { class: 'btn', text: t('닫기'), onclick: closeModal }))));
+}
+
+// rebuildCharts replaces a page's charts by empty ones in the current colours.
+function rebuildCharts(charts) {
+  for (const x of Object.values(charts)) { x.c.destroy(); x.c = makeChart(x.wrap.querySelector('.chart'), x.series, x.yFmt, x.yRange); }
 }
 
 // chartGroup adds titled uPlot charts to parent.
@@ -2013,6 +2047,7 @@ async function pageContainer(id, name) {
 
   render(detail);
   setRange('live');
+  recolor = () => { rebuildCharts(charts); refreshCharts(); };
   const close = openStream(id, { host: render, gone: () => go('/docker') },
     async () => { await seedLive(); if (range === 'live') refreshCharts(); });
   teardown = () => { close(); cleanups.forEach(fn => fn()); document.title = 'Monitoring'; };
@@ -2158,11 +2193,15 @@ async function pageDashboard(id) {
     await save({ name: dash.name, widgets: ws });
     if (!stale(gen)) build(); // on another page it would start charts that nobody stops
   }
-  function move(i, by) {
+  async function move(i, by) {
     const ws = [...dash.widgets], j = i + by;
     if (j < 0 || j >= ws.length) return;
     [ws[i], ws[j]] = [ws[j], ws[i]];
-    setWidgets(ws).catch(e => notice(e.message));
+    try { await setWidgets(ws); } catch (e) { notice(e.message); return; }
+    // The cells are new: the focus goes to the same arrow of the moved widget.
+    if (stale(gen) || !editing || document.activeElement !== document.body) return;
+    const [prev, next] = grid.children[j].querySelectorAll('.dash-tools button');
+    (by < 0 && !prev.disabled || next.disabled ? prev : next).focus({ preventScroll: true });
   }
 
   // ---- data: live buffers per target, filled from /recent and the stream
@@ -2412,12 +2451,12 @@ async function pageDashboard(id) {
       try { (await api('GET', `/api/hosts/${x.id}`)).sample?.containers?.forEach(c => ctrs.push({ host: x.id, ctr: c.name, run: c.state === 'running' })); }
       catch (_) { /* host gone meanwhile */ }
     }));
-    if (stale(gen)) return;
+    if (stale(gen) || modalEl) return;
     for (const x of old?.targets || []) if (x.ctr && !ctrs.some(y => tKey(y) === tKey(x))) ctrs.push(x);
     ctrs.sort((a, b) => a.ctr.localeCompare(b.ctr) || targetName(a).localeCompare(targetName(b)));
 
     let type = old?.type || 'line', kind = old?.targets[0]?.ctr ? 'ctr' : 'host';
-    const picked = new Set((old?.targets || []).map(tKey));
+    const picked = new Set((old?.targets || []).filter(x => x.ctr || hostsById.has(x.host)).map(tKey)); // a deleted host is not in the list
     const choices = () => kind === 'ctr' ? ctrs : agents.map(x => ({ host: x.id }));
     const titleIn = h('input', { type: 'text', maxlength: 64, value: old?.title || '', placeholder: t('비우면 자동') });
     const select = items => h('select', { class: 'field-select' }, items.map(([k, label]) => h('option', { value: k, text: label })));
@@ -2487,6 +2526,7 @@ async function pageDashboard(id) {
   }
 
   build();
+  recolor = build;
   teardown = () => {
     close?.(); cleanups.splice(0).forEach(fn => fn()); document.title = 'Monitoring';
     for (const m of [dashPhone, dashTablet]) m.removeEventListener?.('change', arrange);
@@ -2495,10 +2535,11 @@ async function pageDashboard(id) {
 
 // joinTables aligns [ts, values] tables of several targets on one time
 // axis for uPlot: a target without a point at a time gets undefined there
-// (skipped, the line goes on); its own nulls stay gaps.
+// (skipped, the line goes on). Its own nulls are gaps, and take the times of
+// the other targets around them too (2): otherwise the line crosses the gap.
 function joinTables(tables) {
   if (tables.length === 1) return [tables[0][0], tables[0][1]];
-  return uPlot.join(tables, tables.map(() => 1));
+  return uPlot.join(tables, tables.map(() => [2, 2]));
 }
 
 // ----------------------------------------------------------------- alerts --
@@ -2699,7 +2740,8 @@ function agentTLSPanel() {
   const gen = renderGen;
   const box = h('div', { class: 'panel agent-tls' }, h('h2', { text: t('에이전트 통신') }),
     h('p', { class: 'muted', text: t('불러오는 중…') }));
-  let timer = null;
+  let timer = null, shown = '';
+  const again = () => { clearTimeout(timer); timer = setTimeout(load, 5000); };
   const row = (k, ...v) => h('div', { class: 'kv' }, h('div', { class: 'k', text: k }), h('div', { class: 'v' }, ...v));
 
   async function load() {
@@ -2707,25 +2749,26 @@ function agentTLSPanel() {
     if (stale(gen)) return;
     let d;
     try { d = await api('GET', '/api/agent-tls'); }
-    catch (e) { if (!stale(gen)) box.replaceChildren(h('h2', { text: t('에이전트 통신') }), h('div', { class: 'error', text: e.message })); return; }
+    catch (e) {
+      if (stale(gen)) return;
+      shown = '';
+      box.replaceChildren(h('h2', { text: t('에이전트 통신') }), h('div', { class: 'error', text: e.message }));
+      again();
+      return;
+    }
     if (stale(gen)) return;
+    if (d.next_pin) again(); // agents fetch the new pin one by one
+    if (shown === JSON.stringify(d)) return; // a panel built anew drops the keyboard focus
+    shown = JSON.stringify(d);
     // Whatever the answer is, the panel then shows how things stand.
-    const act = (method, path) => api(method, path).finally(() => { load(); });
+    const act = (method, path, body) => api(method, path, body).finally(() => { load(); });
     // commit switches certificates. The server refuses (409) while agents
     // lack the new pin; switching anyway needs force, which is sent only
     // after the user has agreed to cut those agents off.
-    const commit = async force => {
-      try {
-        const res = await fetch('/api/agent-tls/commit', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 401) { go('/login'); return; }
-        if (res.status === 409 && !force && data.error && data.error !== '준비한 새 인증서가 없습니다') {
-          ask(`${t('그래도 전환할까요?')}\n${tServer(data.error)}`, t('전환'), () => commit(true), true);
-        } else if (!res.ok) throw new Error(tServer(data.error) || t('요청 실패 ({n})', { n: res.status }));
-      } finally { load(); }
-    };
+    const commit = force => act('POST', '/api/agent-tls/commit', { force }).catch(e => {
+      if (e.status !== 409 || force || !e.data?.error || e.data.error === '준비한 새 인증서가 없습니다') throw e;
+      if (!stale(gen)) ask(`${t('그래도 전환할까요?')}\n${e.message}`, t('전환'), () => commit(true), true);
+    });
     const kids = [
       h('h2', { text: t('에이전트 통신') }),
       h('p', { class: 'muted', text: t('에이전트는 대시보드와 다른 수집 포트로, 이 서버가 만든 인증서로 암호화해 접속합니다. 에이전트는 설치할 때 받은 인증서 지문만 믿고, 요청마다 호스트 비밀키로 서명합니다(키 자체는 보내지 않음).') }),
@@ -2738,7 +2781,14 @@ function agentTLSPanel() {
     if (!d.next_pin) {
       kids.push(
         h('p', { class: 'faint', text: t('인증서 키가 유출됐다고 의심될 때 씁니다. 새 인증서를 준비하면 에이전트들이 다음 전송 때 새 지문을 받아 둡니다. 모두 받은 뒤 전환하면 재설치 없이 바뀝니다. 다만 유출된 키로 지금 통신을 가로채고 있는 쪽까지 막지는 못합니다. 그런 정황이 있으면 전환한 뒤 호스트를 삭제하고 에이전트를 다시 등록하세요.') }),
-        h('div', { class: 'row-actions' }, h('button', { class: 'btn', text: t('새 인증서 준비'), onclick: () => act('POST', '/api/agent-tls/next').catch(e => notice(e.message)) })));
+        h('div', { class: 'row-actions' }, h('button', {
+          class: 'btn', text: t('새 인증서 준비'),
+          async onclick() {
+            this.disabled = true;
+            try { await act('POST', '/api/agent-tls/next'); } catch (e) { notice(e.message); }
+            this.disabled = false;
+          },
+        })));
     } else {
       const ready = d.hosts.filter(x => x.ready);
       const waiting = d.hosts.filter(x => !x.ready);
@@ -2755,7 +2805,6 @@ function agentTLSPanel() {
               ? t('{n}개 호스트가 새 지문을 아직 받지 못했습니다.\n지금 전환하면 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다. 전환할까요?', { n: waiting.length })
               : t('새 인증서로 전환할까요? 이후 새로 설치하는 에이전트는 새 지문을 씁니다.'), t('전환'), () => commit(waiting.length > 0), waiting.length > 0),
           })));
-      timer = setTimeout(load, 5000);
     }
     box.replaceChildren(...kids.filter(Boolean));
   }

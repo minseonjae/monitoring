@@ -115,6 +115,7 @@ const I18N = {
     'http:// 주소는 DSM 관리자 비밀번호가 암호화 없이 전송됩니다. 가능하면 https://(기본 5001 포트)를 쓰세요.':
       'With http:// the DSM admin password travels unencrypted. Use https:// (port 5001 by default) if you can.',
     '저장': 'Save', '추가': 'Add', '연결 확인 중…': 'Checking connection…',
+    '전에 확인한 인증서와 다릅니다.': 'This is not the certificate you confirmed before.',
     '이 NAS는 자체 서명 인증서를 씁니다. DSM ': 'This NAS uses a self-signed certificate. Check in DSM ',
     '제어판 → 보안 → 인증서': 'Control Panel → Security → Certificate',
     '에서 지문(SHA-256)이 같은지 확인한 뒤 신뢰하세요. 이후로는 이 인증서만 허용합니다.':
@@ -261,7 +262,6 @@ const I18N = {
     'NAS 인증서를 신뢰할 수 없습니다 (자체 서명). 지문을 확인하고 신뢰해 주세요: {1}': 'The NAS certificate is not trusted (self-signed). Check its fingerprint and trust it: {1}',
     'NAS 인증서가 바뀌었습니다 (지문 {1}). 의도한 변경이면 연결 정보를 다시 저장하세요': 'The NAS certificate changed (fingerprint {1}). If that was intended, save the connection again',
     'NAS에 연결할 수 없습니다: {1}': 'Cannot reach the NAS: {1}',
-    '확인하신 지문과 NAS 인증서가 다릅니다 (현재 {1})': 'The NAS certificate differs from the one you confirmed (now {1})',
     'DSM 오류 {1}': 'DSM error {1}', 'DSM 응답 {1}': 'DSM answered {1}', 'DSM 응답을 해석할 수 없습니다: {1}': 'Cannot parse the DSM response: {1}',
     '전송 실패: {1}': 'Send failed: {1}', '응답 {1}': 'response {1}',
     '작게 (1/3)': 'Small (1/3)',
@@ -374,6 +374,7 @@ const I18N = {
     'http:// 주소는 DSM 관리자 비밀번호가 암호화 없이 전송됩니다. 가능하면 https://(기본 5001 포트)를 쓰세요.':
       'http:// では DSM 管理者パスワードが暗号化されずに送られます。できれば https:// (既定 5001 番ポート) を使ってください。',
     '저장': '保存', '추가': '追加', '연결 확인 중…': '接続を確認中…',
+    '전에 확인한 인증서와 다릅니다.': '以前に確認した証明書とは違います。',
     '이 NAS는 자체 서명 인증서를 씁니다. DSM ': 'この NAS は自己署名証明書を使っています。DSM の ',
     '제어판 → 보안 → 인증서': 'コントロールパネル → セキュリティ → 証明書',
     '에서 지문(SHA-256)이 같은지 확인한 뒤 신뢰하세요. 이후로는 이 인증서만 허용합니다.':
@@ -509,7 +510,6 @@ const I18N = {
     'NAS 인증서를 신뢰할 수 없습니다 (자체 서명). 지문을 확인하고 신뢰해 주세요: {1}': 'NAS の証明書を信頼できません (自己署名)。指紋を確認して信頼してください: {1}',
     'NAS 인증서가 바뀌었습니다 (지문 {1}). 의도한 변경이면 연결 정보를 다시 저장하세요': 'NAS の証明書が変わりました (指紋 {1})。意図した変更なら接続情報を保存し直してください',
     'NAS에 연결할 수 없습니다: {1}': 'NAS に接続できません: {1}',
-    '확인하신 지문과 NAS 인증서가 다릅니다 (현재 {1})': '確認した指紋と NAS の証明書が違います (現在 {1})',
     'DSM 오류 {1}': 'DSM エラー {1}', 'DSM 응답 {1}': 'DSM 応答 {1}', 'DSM 응답을 해석할 수 없습니다: {1}': 'DSM の応答を解釈できません: {1}',
     '전송 실패: {1}': '送信失敗: {1}', '응답 {1}': '応答 {1}',
     '작게 (1/3)': '小 (1/3)',
@@ -594,7 +594,6 @@ const SERVER_PATTERNS = [
   [/^NAS 인증서를 신뢰할 수 없습니다 \(자체 서명\)\. 지문을 확인하고 신뢰해 주세요: (.+)$/, 'NAS 인증서를 신뢰할 수 없습니다 (자체 서명). 지문을 확인하고 신뢰해 주세요: {1}'],
   [/^NAS 인증서가 바뀌었습니다 \(지문 (.+)\)\. 의도한 변경이면 연결 정보를 다시 저장하세요$/, 'NAS 인증서가 바뀌었습니다 (지문 {1}). 의도한 변경이면 연결 정보를 다시 저장하세요'],
   [/^NAS에 연결할 수 없습니다: (.+)$/, 'NAS에 연결할 수 없습니다: {1}'],
-  [/^확인하신 지문과 NAS 인증서가 다릅니다 \(현재 (.+)\)$/, '확인하신 지문과 NAS 인증서가 다릅니다 (현재 {1})'],
   [/^DSM 오류 (\d+)$/, 'DSM 오류 {1}'],
   [/^DSM 응답을 해석할 수 없습니다: (.+)$/, 'DSM 응답을 해석할 수 없습니다: {1}'],
   [/^DSM 응답 (.+)$/, 'DSM 응답 {1}'],

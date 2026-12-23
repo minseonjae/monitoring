@@ -406,6 +406,7 @@ canvas.spark { display: block; width: 90px; height: 22px; }
 .modal.small { width: min(440px, 100%); }
 .modal h1 { margin-bottom: 12px; overflow-wrap: anywhere; }
 .modal.small p { margin: 0 0 8px; overflow-wrap: anywhere; }
+.modal td:nth-child(2) { white-space: normal; overflow-wrap: anywhere; } /* a long host name would push its button out of a phone's view */
 .choices { display: flex; flex-wrap: wrap; gap: 0 24px; }
 .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .fields > div { min-width: 0; }
