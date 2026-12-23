@@ -37,6 +37,11 @@ func main() {
 		log.Fatal(err)
 	}
 	setMemoryLimit()
+	// Go falls back to UTC without a word, and with it the days of the 1-year
+	// charts.
+	if tz := os.Getenv("TZ"); tz != "" && tz != "UTC" && time.Local.String() == "UTC" {
+		log.Printf("TZ=%q: 모르는 시간대라 UTC를 씁니다 (Asia/Seoul처럼 지역/도시로 적으세요)", tz)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -112,6 +112,11 @@ body { word-break: keep-all; overflow-wrap: break-word; }
 html:lang(ja) body { word-break: normal; }
 a { color: inherit; text-decoration: none; }
 button, input, select { font: inherit; color: inherit; }
+/* With an arrow of our own: Safari draws its own select 19px high, whatever
+   the padding. */
+select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(-45deg, transparent 50%, var(--muted) 50%);
+  background-size: 5px 5px; background-position: right 14px center, right 9px center; background-repeat: no-repeat; }
+@media (pointer: coarse) { input, select { font-size: 16px; } } /* an iPhone zooms in on smaller fields, and stays there */
 .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); }
 .faint { color: var(--faint); }
@@ -143,7 +148,7 @@ button, input, select { font: inherit; color: inherit; }
   font-size: 11px; line-height: 18px; text-align: center; font-weight: 700; }
 /* language & theme */
 .prefs { display: flex; align-items: center; gap: 6px; }
-.lang-select { background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 7px; padding: 4px 8px;
+.lang-select { background-color: var(--panel-2); border: 1px solid var(--line-2); border-radius: 7px; padding: 4px 26px 4px 8px;
   font-size: 12px; color: var(--muted); cursor: pointer; }
 .lang-select:hover { color: var(--text); border-color: var(--faint); }
 .lang-select:focus { outline: none; border-color: var(--accent); }
@@ -177,13 +182,15 @@ h2 { font-size: 12px; font-weight: 700; margin: 0 0 12px; color: var(--muted); t
 .btn.primary:hover { filter: brightness(1.08); }
 .btn.danger { color: var(--crit-text); }
 .btn.danger:hover { border-color: var(--crit); }
+.btn.danger.solid { background: var(--crit); border-color: var(--crit); color: var(--on-accent); font-weight: 700; }
+.btn.danger.solid:hover { filter: brightness(1.08); }
 .btn:disabled { opacity: .5; cursor: default; }
 .btn.small { padding: 3px 10px; font-size: 12px; }
 input[type=text], input[type=password], input[type=number], input[type=url] { background: var(--bg); border: 1px solid var(--line-2);
   border-radius: 7px; padding: 8px 10px; width: 100%; transition: border-color .15s; }
 input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
-input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; }
-label { display: block; margin: 12px 0 4px; color: var(--muted); font-size: 13px; }
+input[type=checkbox], input[type=radio] { accent-color: var(--accent); width: 15px; height: 15px; }
+label, .label { display: block; margin: 12px 0 4px; color: var(--muted); font-size: 13px; }
 .error { color: var(--crit-text); min-height: 1.4em; margin-top: 8px; font-size: 13px; }
 
 .auth-box { max-width: 360px; margin: 14vh auto 0; background: var(--panel); border: 1px solid var(--line);
@@ -379,7 +386,7 @@ canvas.spark { display: block; width: 90px; height: 22px; }
 .form-msg { font-size: 13px; margin-top: 10px; min-height: 1.4em; }
 .agent-tls { grid-column: 1 / -1; max-width: 780px; }
 .display-panel .field + .field { margin-top: 14px; }
-.display-panel label { margin-top: 0; }
+.display-panel .label { margin-top: 0; }
 .display-panel .hint { margin: 14px 0 0; font-size: 12px; }
 .agent-tls h3 { font-size: 12px; font-weight: 700; color: var(--muted); letter-spacing: .07em; margin: 22px 0 6px; }
 .agent-tls .kv { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px; }
@@ -389,32 +396,41 @@ canvas.spark { display: block; width: 90px; height: 22px; }
 @media (max-width: 720px) { .settings { grid-template-columns: 1fr; } }
 
 /* --------------------------------------------------------------- modal -- */
-.modal-bg { position: fixed; inset: 0; background: var(--backdrop); backdrop-filter: blur(2px); display: flex; align-items: flex-start;
-  justify-content: center; padding: 12vh 12px 12px; z-index: 20; overflow-y: auto; }
-.modal { background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; padding: 24px;
-  width: min(660px, 100%); box-shadow: 0 24px 70px var(--shadow); }
-.modal h1 { margin-bottom: 12px; }
-.modal .ranges { flex-wrap: wrap; }
-.modal .ranges button { white-space: normal; text-align: left; }
+/* A tall dialog first takes the room above it, then scrolls inside, while its
+   buttons stay in view. */
+.modal-bg { position: fixed; inset: 0; background: var(--backdrop); backdrop-filter: blur(2px); display: flex; flex-direction: column;
+  align-items: center; padding: 12px; z-index: 20; }
+.modal-bg::before { content: ""; flex: 0 1000 11vh; }
+.modal { background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; padding: 24px 24px 0;
+  width: min(660px, 100%); min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-padding: 24px 0 76px; box-shadow: 0 24px 70px var(--shadow); }
+.modal.small { width: min(440px, 100%); }
+.modal h1 { margin-bottom: 12px; overflow-wrap: anywhere; }
+.modal.small p { margin: 0 0 8px; overflow-wrap: anywhere; }
+.choices { display: flex; flex-wrap: wrap; gap: 0 24px; }
+.fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.fields > div { min-width: 0; }
+.fields > [hidden] ~ .title-field { grid-column: 1 / -1; } /* a number has no range: the title takes its room */
 .code { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; font-family: var(--mono);
   font-size: 12.5px; word-break: break-all; white-space: pre-wrap; user-select: all; margin: 8px 0; } /* pre-wrap: a checksum line needs its two spaces when copied by hand */
 .copy-field { position: fixed; top: 0; left: -9999px; font-size: 16px; } /* iOS zooms in on smaller fields */
 .copy-msg { flex: 1 1 200px; font-size: 13px; }
 .copy-msg:empty { display: none; }
-.modal .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+.modal .actions { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: flex-end;
+  padding: 20px 0 24px; background: linear-gradient(transparent, var(--panel) 16px); }
+.modal .actions .error { flex: 1 1 200px; margin: 0; min-width: 0; min-height: 0; } /* min-width: a long word (a fingerprint) breaks */
+.modal .actions .error:empty { display: none; }
 .pin { border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; margin-top: 12px; }
 .pin .code { margin: 8px 0; word-break: break-all; }
 
 /* ---------------------------------------------------------- dashboards -- */
 .dash-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
 .dash-cell { position: relative; min-width: 0; display: flex; flex-direction: column; }
-.dash-cell.w-2 { grid-column: span 2; }
-.dash-cell.w-3 { grid-column: span 3; }
-.dash-cell.w-4 { grid-column: span 4; }
-.dash-cell.w-6 { grid-column: span 6; }
 .dash-cell > .chart-box { flex: 1; }
-/* A tile keeps its own height beside a taller chart. */
+/* A number keeps its own height beside a chart. In two lines (placeWidgets)
+   the numbers share the chart's height. */
 .dash-cell.tile { align-self: start; }
+.dash-cell.tile.stacked { align-self: stretch; }
+.dash-cell.stacked > .dash-tile { flex: 1; padding-block: 10px; } /* two of them are no taller than a chart */
 .dash-tile { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px;
   border-left: 3px solid var(--line-2); min-width: 0; }
 .dash-tile.warn { border-left-color: var(--warn); }
@@ -431,20 +447,14 @@ canvas.spark { display: block; width: 90px; height: 22px; }
 .dash-grid.editing .dash-cell { outline: 1px dashed var(--line-2); outline-offset: 4px; border-radius: var(--radius); cursor: grab; }
 .dash-cell.dragging { opacity: .45; }
 .dash-tools { display: flex; gap: 6px; justify-content: flex-end; margin-top: 8px; }
-.dash-targets { max-height: 240px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 2px 10px; margin-top: 8px; }
+.dash-targets { max-height: min(240px, 32vh); overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 2px 10px; margin-top: 8px; }
 label.dash-target { display: flex; align-items: center; gap: 8px; margin: 7px 0; color: var(--text); font-size: 13px; cursor: pointer; }
+label.dash-target input { flex: none; margin: 2px 3px 2px 4px; }
 /* A select in a form: sized and coloured like the text inputs beside it. */
-.field-select { width: 100%; background: var(--bg); border: 1px solid var(--line-2); border-radius: 7px; padding: 8px 10px; cursor: pointer;
+.field-select { width: 100%; background-color: var(--bg); border: 1px solid var(--line-2); border-radius: 7px; padding: 8px 28px 8px 10px; cursor: pointer;
   transition: border-color .15s; }
 .field-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
 .card.dash-link .sub { margin: 3px 0 0; }
-@media (max-width: 1000px) {
-  .dash-cell.w-2 { grid-column: span 3; }
-  .dash-cell.w-4 { grid-column: span 6; }
-}
-@media (max-width: 720px) {
-  .dash-cell.w-2, .dash-cell.w-3, .dash-cell.w-4 { grid-column: span 6; }
-}
 
 /* --------------------------------------------------------------- uPlot -- */
 /* The legend is a table: without the resets it gets our table's cell lines. */
@@ -508,5 +518,11 @@ label.dash-target { display: flex; align-items: center; gap: 8px; margin: 7px 0;
 }
 /* Language and theme are in the settings too; here they would cost a phone
    a second row of the top bar. */
-@media (max-width: 500px) { .topbar .prefs { display: none; } }
+@media (max-width: 500px) {
+  .topbar .prefs { display: none; }
+  .modal { padding: 18px 16px 0; }
+  .modal .actions { padding-bottom: 16px; }
+  .modal .actions .error, .copy-msg { flex-basis: 100%; }
+  .fields .title-field { grid-column: 1 / -1; }
+}
 @media (max-width: 400px) { .topbar { column-gap: 8px; } .topbar nav a { padding: 6px 5px; } }

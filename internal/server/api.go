@@ -292,15 +292,19 @@ var historyRanges = map[string]struct {
 	"24h": {24 * time.Hour, "1m", 60},
 	"7d":  {7 * 24 * time.Hour, "1m", 60},
 	"30d": {30 * 24 * time.Hour, "1h", 3600},
-	"1y":  {365 * 24 * time.Hour, "1h", 3600},
+	"1y":  {365 * 24 * time.Hour, "1h", histDay}, // shorter steps draw day and night as one solid band
 }
+
+// histDay is the step of one point a day. Such points begin at midnight of
+// the server's time zone (TZ), not of UTC.
+const histDay = 86400
 
 // historyMaxPoints bounds each series: more points than a chart can draw
 // only cost transfer and parsing. Longer ranges are averaged into wider
-// steps (7d: 7 min, 1y: 6 h).
+// steps (7d: 7 min).
 const historyMaxPoints = 1500
 
-// historyStep is the output step for a range: the tier's own step, or the
+// historyStep is the output step for a range: the range's own step, or the
 // smallest multiple of it that keeps the range within historyMaxPoints.
 func historyStep(span time.Duration, tierStep int64) int64 {
 	need := int64(span/time.Second) / historyMaxPoints
@@ -340,9 +344,18 @@ func newHistAcc(cols []string, step int64) *histAcc {
 	return a
 }
 
+// histStart is the beginning of the point that ts belongs to.
+func histStart(ts, step int64, loc *time.Location) int64 {
+	if step < histDay {
+		return ts - ts%step
+	}
+	y, m, d := time.Unix(ts, 0).In(loc).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, loc).Unix()
+}
+
 // add folds one row; nil values are unknown. vals is not kept.
 func (a *histAcc) add(ts int64, vals []*float64) {
-	start := ts - ts%a.step
+	start := histStart(ts, a.step, time.Local)
 	if a.open && start != a.start {
 		a.flush()
 	}
@@ -389,7 +402,9 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "range는 1h, 6h, 24h, 7d, 30d, 1y 중 하나")
 		return
 	}
-	from := time.Now().Add(-rg.span).Unix()
+	step := historyStep(rg.span, rg.step)
+	// The first point is a whole one too, not only what the range leaves of it.
+	from := histStart(time.Now().Add(-rg.span).Unix(), step, time.Local)
 
 	var cols []string
 	var q string
@@ -414,7 +429,6 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	step := historyStep(rg.span, rg.step)
 	acc := newHistAcc(cols, step)
 	scan := make([]any, len(cols)+1)
 	var t int64

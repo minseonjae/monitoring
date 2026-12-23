@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +63,7 @@ func vals(p []*float64) []any {
 }
 
 func TestHistoryStep(t *testing.T) {
-	for rg, want := range map[string]int64{"1h": 10, "6h": 60, "24h": 60, "7d": 420, "30d": 3600, "1y": 21600} {
+	for rg, want := range map[string]int64{"1h": 10, "6h": 60, "24h": 60, "7d": 420, "30d": 3600, "1y": 86400} {
 		r := historyRanges[rg]
 		step := historyStep(r.span, r.step)
 		if step != want || int64(r.span/time.Second)/step > historyMaxPoints {
@@ -83,7 +84,10 @@ func TestHistoryDownsample(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The range begins somewhere in its first point, which counts in full.
+	first := histStart(time.Now().Add(-7*24*time.Hour).Unix(), 420, time.Local)
 	for i := range 7 {
+		ins(first+int64(i)*60, float64(i+2), 1)
 		ins(b+int64(i)*60, float64(i+1), float64(10*(i+1)))
 	}
 	ins(b+420, 100, 100)
@@ -92,17 +96,92 @@ func TestHistoryDownsample(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	if out.Step != 420 || len(out.TS) != 2 || out.TS[0] != b || out.TS[1] != b+420 {
+	if out.Step != 420 || !slices.Equal(out.TS, []int64{first, b, b + 420}) {
 		t.Fatalf("buckets: step %d ts %v", out.Step, out.TS)
 	}
-	if got := vals(out.CPU); got[0] != 4.0 || got[1] != 100.0 {
+	if got := vals(out.CPU); got[0] != 5.0 || got[1] != 4.0 || got[2] != 100.0 {
 		t.Errorf("cpu averages: %v", got)
 	}
-	if got := vals(out.CPUMax); got[0] != 70.0 || got[1] != 100.0 {
+	if got := vals(out.CPUMax); got[1] != 70.0 || got[2] != 100.0 {
 		t.Errorf("cpu_max maxima: %v", got)
 	}
-	if out.Temp[0] != nil || len(out.Temp) != 2 {
+	if out.Temp[0] != nil || len(out.Temp) != 3 {
 		t.Errorf("all-null column: %v", vals(out.Temp))
+	}
+}
+
+// A day begins at local midnight, also where the clocks change.
+func TestHistoryDayStart(t *testing.T) {
+	zone := func(name string) *time.Location {
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			t.Skip(err)
+		}
+		return loc
+	}
+	seoul, berlin, santiago := zone("Asia/Seoul"), zone("Europe/Berlin"), zone("America/Santiago")
+	for _, c := range []struct {
+		loc      *time.Location
+		at, want string
+	}{
+		{seoul, "2026-12-22T00:00:00+09:00", "2026-12-22T00:00:00+09:00"},
+		{seoul, "2026-12-22T08:59:00+09:00", "2026-12-22T00:00:00+09:00"}, // still 21 December in UTC
+		{seoul, "2026-12-22T23:59:59+09:00", "2026-12-22T00:00:00+09:00"},
+		{berlin, "2026-03-29T23:00:00+02:00", "2026-03-29T00:00:00+01:00"}, // 23 hours long
+		{berlin, "2026-10-25T23:00:00+01:00", "2026-10-25T00:00:00+02:00"}, // 25 hours long
+	} {
+		at, _ := time.Parse(time.RFC3339, c.at)
+		want, _ := time.Parse(time.RFC3339, c.want)
+		if got := histStart(at.Unix(), histDay, c.loc); got != want.Unix() {
+			t.Errorf("%s in %s: day starts %s, want %s", c.at, c.loc, time.Unix(got, 0).In(c.loc), c.want)
+		}
+	}
+	// Midnight is skipped on 2026-09-06 in Chile: every hour of that day must
+	// still land in one point.
+	first := histStart(time.Date(2026, 9, 6, 1, 0, 0, 0, santiago).Unix(), histDay, santiago)
+	last := histStart(time.Date(2026, 9, 6, 23, 0, 0, 0, santiago).Unix(), histDay, santiago)
+	if first != last {
+		t.Errorf("one day in two points: %d and %d", first, last)
+	}
+	// Shorter steps stay aligned to UTC, like the stored rows.
+	if got := histStart(1000, 420, seoul); got != 840 {
+		t.Errorf("7-minute point starts at %d, want 840", got)
+	}
+}
+
+// 1y gives one average a day.
+func TestHistoryYear(t *testing.T) {
+	ctx := context.Background()
+	srv, st, db := newTestServer(t)
+	st.hosts["h"] = &hostState{id: "h", name: "h"}
+	now := time.Now()
+	day := func(back int) time.Time {
+		return time.Date(now.Year(), now.Month(), now.Day()-back, 0, 0, 0, 0, time.Local)
+	}
+	// The range begins in the middle of a day, and that day counts in full.
+	first := time.Unix(histStart(now.Add(-365*24*time.Hour).Unix(), histDay, time.Local), 0)
+	for from, cpu := range map[time.Time]float64{first: 10, day(10): 20, day(9): 40, day(3): 60} { // nothing on days 8 to 4
+		for hour := 1; hour <= 20; hour++ { // also inside a day of 23 hours, or one without a midnight
+			v := cpu + float64(hour%2)*10 // the average is cpu + 5
+			if _, err := db.ExecContext(ctx, "INSERT INTO host_1h (host_id, ts, cpu, cpu_max) VALUES ('h', ?, ?, ?)",
+				from.Add(time.Duration(hour)*time.Hour).Unix(), v, v+1); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rec := call(srv.handleHistory, "GET", "/api/hosts/h/history?range=1y", "", "id", "h")
+	var out historyOut
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if want := []int64{first.Unix(), day(10).Unix(), day(9).Unix(), day(3).Unix()}; out.Step != 86400 || !slices.Equal(out.TS, want) {
+		t.Fatalf("step %d ts %v, want %v", out.Step, out.TS, want)
+	}
+	if got := vals(out.CPU); got[0] != 15.0 || got[1] != 25.0 || got[2] != 45.0 || got[3] != 65.0 {
+		t.Errorf("cpu averages: %v", got)
+	}
+	if got := vals(out.CPUMax); got[0] != 21.0 || got[1] != 31.0 || got[3] != 71.0 {
+		t.Errorf("cpu_max maxima: %v", got)
 	}
 }
 

@@ -90,8 +90,9 @@ const I18N = {
     '에이전트 연결을 기다리는 중…': 'Waiting for the agent to connect…',
     '✓ "{name}" 등록됨 · 수신 중': '✓ "{name}" enrolled · receiving',
     '✓ "{name}" 등록됨 · 이제 run을 실행하세요': '✓ "{name}" enrolled · now start it with run',
-    'Linux ARM64 (라즈베리파이)': 'Linux ARM64 (Raspberry Pi)',
-    'Linux ARM 32비트 (라즈베리파이 OS 32비트)': 'Linux ARM 32-bit (Raspberry Pi OS 32-bit)',
+    '운영체제': 'System', 'ARM 32비트': 'ARM 32-bit',
+    'CPU를 모르면 대상 머신에서 uname -m을 실행하세요. aarch64는 ARM64(라즈베리파이), armv7l은 ARM 32비트(32비트 라즈베리파이 OS)입니다.':
+      'Not sure about the CPU? Run uname -m on the target machine: aarch64 is ARM64 (Raspberry Pi), armv7l is ARM 32-bit (32-bit Raspberry Pi OS).',
     '내려받은 파일의 SHA-256이 다릅니다': 'SHA-256 of the downloaded file does not match',
     'PowerShell을 "관리자 권한으로 실행"한 뒤 붙여넣으세요. 내려받은 파일의 SHA-256을 확인하고, Program Files에 설치해 Windows 서비스로 시작합니다.':
       'Open PowerShell with "Run as administrator" and paste this. It checks the SHA-256 of the download, installs into Program Files and starts a Windows service.',
@@ -109,6 +110,7 @@ const I18N = {
     '서버와 연결이 끊겼습니다. 화면의 값은 {time}에 멈춰 있습니다. 다시 연결하는 중…': 'Lost the connection to the server. These numbers are from {time}. Reconnecting…',
     '서버에 연결하지 못하고 있습니다. 다시 연결하는 중…': 'Cannot reach the server. Reconnecting…',
     '명령 복사': 'Copy command', '닫기': 'Close',
+    '처리하지 못했습니다': 'That did not work', '만들기': 'Create', '버리기': 'Discard',
     // NAS
     'http:// 주소는 DSM 관리자 비밀번호가 암호화 없이 전송됩니다. 가능하면 https://(기본 5001 포트)를 쓰세요.':
       'With http:// the DSM admin password travels unencrypted. Use https:// (port 5001 by default) if you can.',
@@ -192,8 +194,7 @@ const I18N = {
     '{n}개 호스트가 새 지문을 아직 받지 못했습니다.\n지금 전환하면 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다. 전환할까요?':
       '{n} host(s) do not have the new pin yet.\nIf you switch now they lose their connection and need their agent reinstalled. Switch anyway?',
     '새 인증서로 전환할까요? 이후 새로 설치하는 에이전트는 새 지문을 씁니다.': 'Switch to the new certificate? Agents installed from now on use the new pin.',
-    '{e}\n\n그래도 전환할까요? 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다.':
-      '{e}\n\nSwitch anyway? Those hosts lose their connection and need their agent reinstalled.',
+    '그래도 전환할까요?': 'Switch anyway?',
 
     // ---- messages from the server (errors, alerts)
     '아이디는 1~64자여야 합니다': 'Username must be 1–64 characters', '비밀번호가 너무 깁니다': 'Password is too long',
@@ -271,7 +272,6 @@ const I18N = {
     '네트워크 송신': 'Network out',
     '디스크 읽기': 'Disk read',
     '디스크 쓰기': 'Disk write',
-    '새 대시보드 이름': 'Name of the new dashboard',
     '새 대시보드': 'New dashboard',
     '대시보드': 'Dashboards',
     '대시보드가 없습니다': 'No dashboards yet',
@@ -302,6 +302,7 @@ const I18N = {
     '대상': 'Targets',
     '지표': 'Metric',
     '크기': 'Size',
+    '그래프 옆의 숫자 위젯은 윗줄이 차면 아랫줄에 이어서 놓입니다.': 'Numbers beside a chart go on in a second line once the first is full.',
     '제목 (선택)': 'Title (optional)',
     '대시보드 이름은 1~64자여야 합니다': 'A dashboard name must be 1–64 characters',
     '위젯은 대시보드마다 최대 48개입니다': 'A dashboard can have at most 48 widgets',
@@ -349,8 +350,9 @@ const I18N = {
     '에이전트 연결을 기다리는 중…': 'エージェントの接続を待っています…',
     '✓ "{name}" 등록됨 · 수신 중': '✓「{name}」を登録 · 受信中',
     '✓ "{name}" 등록됨 · 이제 run을 실행하세요': '✓「{name}」を登録 · run で起動してください',
-    'Linux ARM64 (라즈베리파이)': 'Linux ARM64 (Raspberry Pi)',
-    'Linux ARM 32비트 (라즈베리파이 OS 32비트)': 'Linux ARM 32ビット (Raspberry Pi OS 32ビット)',
+    '운영체제': 'OS', 'ARM 32비트': 'ARM 32ビット',
+    'CPU를 모르면 대상 머신에서 uname -m을 실행하세요. aarch64는 ARM64(라즈베리파이), armv7l은 ARM 32비트(32비트 라즈베리파이 OS)입니다.':
+      'CPU が分からない場合は対象マシンで uname -m を実行してください。aarch64 は ARM64 (Raspberry Pi)、armv7l は ARM 32ビット (32ビットの Raspberry Pi OS) です。',
     '내려받은 파일의 SHA-256이 다릅니다': 'SHA-256 mismatch',
     'PowerShell을 "관리자 권한으로 실행"한 뒤 붙여넣으세요. 내려받은 파일의 SHA-256을 확인하고, Program Files에 설치해 Windows 서비스로 시작합니다.':
       'PowerShell を「管理者として実行」して貼り付けてください。ダウンロードしたファイルの SHA-256 を確認し、Program Files にインストールして Windows サービスとして起動します。',
@@ -368,6 +370,7 @@ const I18N = {
     '서버와 연결이 끊겼습니다. 화면의 값은 {time}에 멈춰 있습니다. 다시 연결하는 중…': 'サーバーとの接続が切れました。画面の値は {time} の時点のものです。再接続しています…',
     '서버에 연결하지 못하고 있습니다. 다시 연결하는 중…': 'サーバーに接続できません。再接続しています…',
     '명령 복사': 'コマンドをコピー', '닫기': '閉じる',
+    '처리하지 못했습니다': '処理できませんでした', '만들기': '作成', '버리기': '破棄',
     'http:// 주소는 DSM 관리자 비밀번호가 암호화 없이 전송됩니다. 가능하면 https://(기본 5001 포트)를 쓰세요.':
       'http:// では DSM 管理者パスワードが暗号化されずに送られます。できれば https:// (既定 5001 番ポート) を使ってください。',
     '저장': '保存', '추가': '追加', '연결 확인 중…': '接続を確認中…',
@@ -445,8 +448,7 @@ const I18N = {
     '{n}개 호스트가 새 지문을 아직 받지 못했습니다.\n지금 전환하면 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다. 전환할까요?':
       '{n} 台のホストがまだ新しいピンを受け取っていません。\n今切り替えるとそれらは接続できなくなり、エージェントの再インストールが必要です。切り替えますか？',
     '새 인증서로 전환할까요? 이후 새로 설치하는 에이전트는 새 지문을 씁니다.': '新しい証明書に切り替えますか？以後インストールするエージェントは新しいピンを使います。',
-    '{e}\n\n그래도 전환할까요? 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다.':
-      '{e}\n\nそれでも切り替えますか？それらのホストは接続できなくなり、エージェントの再インストールが必要です。',
+    '그래도 전환할까요?': 'それでも切り替えますか？',
 
     '아이디는 1~64자여야 합니다': 'ユーザー名は1〜64文字にしてください', '비밀번호가 너무 깁니다': 'パスワードが長すぎます',
     '이미 계정이 있습니다': 'アカウントは既にあります', '해당 계정이 없습니다': 'そのアカウントはありません',
@@ -518,7 +520,6 @@ const I18N = {
     '네트워크 송신': 'ネットワーク送信',
     '디스크 읽기': 'ディスク読み取り',
     '디스크 쓰기': 'ディスク書き込み',
-    '새 대시보드 이름': '新しいダッシュボードの名前',
     '새 대시보드': '新しいダッシュボード',
     '대시보드': 'ダッシュボード',
     '대시보드가 없습니다': 'ダッシュボードがありません',
@@ -549,6 +550,7 @@ const I18N = {
     '대상': '対象',
     '지표': '指標',
     '크기': 'サイズ',
+    '그래프 옆의 숫자 위젯은 윗줄이 차면 아랫줄에 이어서 놓입니다.': 'グラフの横の数値ウィジェットは、1段目が埋まると2段目に続けて並びます。',
     '제목 (선택)': 'タイトル (任意)',
     '대시보드 이름은 1~64자여야 합니다': 'ダッシュボード名は 1〜64 文字にしてください',
     '위젯은 대시보드마다 최대 48개입니다': 'ウィジェットはダッシュボードごとに最大 48 個です',

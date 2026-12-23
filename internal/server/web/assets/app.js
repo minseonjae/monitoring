@@ -204,13 +204,14 @@ function themeButton() {
   return btn;
 }
 
-// segmented is a row of toggle buttons (the settings page's choices).
-function segmented(items, current, onPick) {
-  const btns = items.map(([k, label]) => h('button', { type: 'button', text: label, onclick: () => onPick(k) }));
+// segmented is a named row of toggle buttons. items: [[key, label, disabled]].
+// The buttons stay while the choice changes, so the keyboard focus does too.
+function segmented(name, items, current, onPick) {
+  const btns = items.map(([k, label, off]) => h('button', { type: 'button', text: label, disabled: off, onclick: () => { onPick(k); draw(); } }));
   const draw = () => btns.forEach((b, i) => press(b, items[i][0] === current()));
-  prefWidgets.push(draw);
   draw();
-  return h('div', { class: 'ranges' }, btns);
+  const title = h('div', { class: 'label', id: `field-${++fieldSeq}`, text: name });
+  return { el: h('div', { class: 'field', role: 'group', 'aria-labelledby': title.id }, title, h('div', { class: 'ranges' }, btns)), draw };
 }
 
 // Every widget showing a preference redraws when one of them changes it.
@@ -294,7 +295,7 @@ async function render() {
     else on = path.startsWith(href);
     a.classList.toggle('active', on);
   }
-  document.activeElement?.blur?.(); // close the dropdown after a click
+  if (!modalEl) document.activeElement?.blur?.(); // close the dropdown after a click
 
   const moved = lastPage !== '' && cur !== lastPage;
   lastPage = cur;
@@ -690,11 +691,13 @@ let onOverviewUpdate = () => {};
 
 function closeModal() {
   if (modalEl) {
-    modalEl.remove(); modalEl = null;
+    const el = modalEl;
+    el.remove(); modalEl = null;
     document.removeEventListener('keydown', modalKeys);
     const back = modalReturn;
     modalReturn = null;
     if (back?.isConnected) back.focus({ preventScroll: true });
+    el.dispatchEvent(new Event('closed'));
   }
   onOverviewUpdate = () => {};
 }
@@ -704,11 +707,22 @@ function closeModal() {
 function showModal(box) {
   closeModal();
   modalReturn = document.activeElement;
-  box.setAttribute('role', 'dialog');
+  if (!box.hasAttribute('role')) box.setAttribute('role', 'dialog');
   box.setAttribute('aria-modal', 'true');
   const title = box.querySelector('h1');
   if (title) { title.id = 'modal-title'; box.setAttribute('aria-labelledby', 'modal-title'); }
-  modalEl = h('div', { class: 'modal-bg', onclick: e => { if (e.target === modalEl) closeModal(); } }, box);
+  // A click beside the dialog closes it, but not the end of a text selection
+  // that was dragged out of an input. A press right after the dialog opened is
+  // the second half of a double click on the button behind it: it must neither
+  // close the dialog nor answer it. (detail is 0 for the keyboard.)
+  const opened = performance.now();
+  let pressed = null, tooSoon = false;
+  modalEl = h('div', { class: 'modal-bg',
+    onpointerdown: e => { pressed = e.target; tooSoon = performance.now() - opened < 400; },
+    onclick: e => { if (e.target === modalEl && pressed === modalEl) closeModal(); } }, box);
+  for (const type of ['mousedown', 'click']) {
+    modalEl.addEventListener(type, e => { if (tooSoon && e.detail) { e.preventDefault(); e.stopPropagation(); } }, true);
+  }
   document.body.append(modalEl);
   document.addEventListener('keydown', modalKeys);
   modalFocusables()[0]?.focus();
@@ -729,6 +743,68 @@ function modalKeys(e) {
     e.preventDefault();
     (e.shiftKey ? last : first).focus();
   }
+}
+
+// Of a held-down Enter only the first press counts. The repeats would answer
+// the dialog that it opened, or open again the one that it has just closed.
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.repeat && (modalEl || e.target.closest?.('button'))) e.preventDefault();
+});
+
+// dialogActions is the bottom row of a dialog that has something to do: room
+// for an error, "cancel" and OK.
+const dialogActions = (ok, cls = 'btn primary') => h('div', { class: 'actions' }, h('div', { class: 'error', role: 'alert' }),
+  h('button', { class: 'btn', type: 'button', text: t('취소'), onclick: closeModal }), h('button', { class: cls, type: 'submit', text: ok }));
+
+// submitDialog does the work of such a dialog. The dialog closes when run is
+// done; if run throws, it stays and shows the reason. A request that is out
+// cannot be taken back, so meanwhile "cancel" reads "close".
+async function submitDialog(box, run, field) {
+  const [err, back, ok] = box.querySelector('.actions').children;
+  if (ok.disabled) return; // running already
+  ok.disabled = true; back.textContent = t('닫기'); err.textContent = '';
+  try {
+    await run();
+    if (box.isConnected) closeModal();
+  } catch (e) {
+    if (!box.isConnected) { notice(e.message); return; } // closed before the answer came
+    ok.disabled = false; back.textContent = t('취소'); err.textContent = e.message;
+    (field || ok).focus();
+  }
+}
+
+// smallDialog asks a question, or for one line of text (field), in the app's
+// own style: the browser's confirm() and prompt() look foreign, stop the live
+// data, and cannot say why a request failed. run does the work.
+function smallDialog({ title, lines = [], label, field, ok, danger, run }) {
+  const box = h('form', {
+    class: 'modal small', role: field ? 'dialog' : 'alertdialog', 'aria-describedby': lines.length ? 'modal-text' : null,
+    onsubmit(e) { e.preventDefault(); submitDialog(box, () => run(field?.value.trim()), field); },
+  },
+    h('h1', { text: title }),
+    lines.length ? h('div', { id: 'modal-text' }, lines.map(s => h('p', { class: 'muted', text: s }))) : null,
+    field ? [labelFor(field, label), field] : null,
+    dialogActions(ok, danger ? 'btn danger solid' : undefined));
+  showModal(box); // focus: the field, or "cancel" ...
+  if (field) field.select();
+  else if (!danger) box.querySelector('[type=submit]').focus(); // ... unless a quick Enter does no harm
+}
+// ask: the first line of text is the question, the others explain it.
+function ask(text, ok, run, danger) {
+  const [title, ...lines] = text.split('\n').filter(Boolean);
+  smallDialog({ title, lines, ok, run, danger });
+}
+function askText(title, label, value, ok, run) {
+  smallDialog({ title, label, field: h('input', { type: 'text', maxlength: 64, value, autocomplete: 'off' }), ok, run });
+}
+// notice says that something failed which no dialog can show. An open dialog
+// may be half filled in: the notice waits until it is closed.
+function notice(message) {
+  if (location.pathname === '/login') return; // the session has ended, the page says enough
+  if (modalEl) { modalEl.addEventListener('closed', () => setTimeout(notice, 0, message)); return; }
+  showModal(h('div', { class: 'modal small', role: 'alertdialog', 'aria-describedby': 'modal-text' },
+    h('h1', { text: t('처리하지 못했습니다') }), h('p', { class: 'muted', id: 'modal-text', text: message }),
+    h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'button', text: t('닫기'), onclick: closeModal }))));
 }
 
 // copyText puts text on the clipboard. The dashboard is plain http by design
@@ -754,7 +830,7 @@ async function copyText(text) {
 async function openEnrollModal() {
   let tok;
   try { tok = await api('POST', '/api/enroll-tokens'); }
-  catch (e) { alert(e.message); return; }
+  catch (e) { notice(e.message); return; }
 
   const status = h('p', { class: 'muted', text: t('에이전트 연결을 기다리는 중…') });
   const knownIds = new Set();
@@ -767,14 +843,12 @@ async function openEnrollModal() {
       status.textContent = t(added.online ? '✓ "{name}" 등록됨 · 수신 중' : '✓ "{name}" 등록됨 · 이제 run을 실행하세요', { name: added.name });
     }
   };
-  const targets = [
-    ['monitoring-agent-linux-amd64', 'Linux x86_64'],
-    ['monitoring-agent-linux-arm64', t('Linux ARM64 (라즈베리파이)')],
-    ['monitoring-agent-linux-armv7', t('Linux ARM 32비트 (라즈베리파이 OS 32비트)')],
-    ['monitoring-agent-darwin-arm64', 'macOS (Apple Silicon)'],
-    ['monitoring-agent-darwin-amd64', 'macOS (Intel)'],
-    ['monitoring-agent-windows-amd64.exe', 'Windows'],
-  ];
+  // The agent files, by system and processor.
+  const systems = {
+    Linux: [['linux-amd64', 'x86_64'], ['linux-arm64', 'ARM64'], ['linux-armv7', t('ARM 32비트')]],
+    macOS: [['darwin-arm64', 'Apple Silicon'], ['darwin-amd64', 'Intel']],
+    Windows: [['windows-amd64.exe', 'x86_64']],
+  };
   const available = new Set(tok.downloads || []);
   const cmd = h('div', { class: 'code' });
   const note = h('p', { class: 'faint' });
@@ -791,15 +865,18 @@ async function openEnrollModal() {
       if (ok) copyTimer = setTimeout(() => { copyMsg.textContent = ''; }, 3000);
     },
   });
-  let file = targets[0][0];
-  const tabs = targets.map(([f, label]) => h('button', {
-    type: 'button', text: label, onclick: () => { file = f; draw(); },
-  }));
+  let os = 'Linux';
+  const chosen = Object.fromEntries(Object.entries(systems).map(([k, items]) => [k, items[0][0]]));
+  const osRow = segmented(t('운영체제'), Object.keys(systems).map(k => [k, k]), () => os, k => { os = k; draw(); }).el;
+  const cpuRows = Object.entries(systems).filter(([, items]) => items.length > 1)
+    .map(([k, items]) => [k, segmented('CPU', items, () => chosen[k], f => { chosen[k] = f; draw(); }).el]);
+  const cpuHint = h('p', { class: 'faint', text: t('CPU를 모르면 대상 머신에서 uname -m을 실행하세요. aarch64는 ARM64(라즈베리파이), armv7l은 ARM 32비트(32비트 라즈베리파이 OS)입니다.') });
   // Shell-safe: server, pin and token are URL/base64 characters only.
   const args = `install --server ${tok.server} --pin '${tok.pin}' --token ${tok.token}`;
   function draw() {
-    tabs.forEach((b, i) => press(b, targets[i][0] === file));
-    const win = file.endsWith('.exe');
+    for (const [k, row] of cpuRows) showEl(row, k === os);
+    showEl(cpuHint, os === 'Linux');
+    const file = `monitoring-agent-${chosen[os]}`, win = os === 'Windows';
     const sum = (tok.sha256 || {})[file];
     const url = `${tok.server}/downloads/${file}`;
     let text;
@@ -831,7 +908,7 @@ async function openEnrollModal() {
       h('h1', { text: t('호스트 추가') }),
       h('p', { class: 'muted' }, t('대상 머신에서 아래 명령을 실행하세요. 토큰은 1회용이며 '),
         h('b', { text: new Date(tok.expires_at * 1000).toLocaleTimeString(LOCALE) }), t('까지 유효합니다.')),
-      h('div', { class: 'ranges' }, tabs),
+      h('div', { class: 'choices' }, osRow, cpuRows.map(([, row]) => row)), cpuHint,
       cmd, note,
       h('p', { class: 'faint' }, t('에이전트는 수집 포트 '), h('b', { text: tok.server }),
         t('로 접속합니다. 이 포트는 대상 머신에서 열려 있어야 합니다.')),
@@ -861,7 +938,7 @@ async function openNASModal(hostId) {
   let pin = '';
   if (hostId) {
     try { const cur = await api('GET', `/api/nas/${hostId}`); url.value = cur.url; url.dispatchEvent(new Event('input')); user.value = cur.username; pin = cur.pin; }
-    catch (e) { alert(e.message); return; }
+    catch (e) { notice(e.message); return; }
   }
   const form = h('form', {
     class: 'modal',
@@ -884,6 +961,7 @@ async function openNASModal(hostId) {
               t('에서 지문(SHA-256)이 같은지 확인한 뒤 신뢰하세요. 이후로는 이 인증서만 허용합니다.')),
             h('div', { class: 'code', text: data.fingerprint.match(/../g).join(':') }),
             h('button', { class: 'btn', type: 'button', text: t('이 인증서를 신뢰하고 계속'), onclick: () => { pin = data.fingerprint; pinBox.hidden = true; form.requestSubmit(); } }));
+          pinBox.scrollIntoView({ block: 'nearest' }); // in a low window it is below the visible part
           return;
         }
         if (!res.ok) throw new Error(tServer(data.error) || t('요청 실패 ({n})', { n: res.status }));
@@ -898,8 +976,8 @@ async function openNASModal(hostId) {
     labelFor(url, t('DSM 주소')), url, httpWarn,
     labelFor(user, t('DSM 계정 (administrators 그룹, 2단계 인증 끔 — 모니터링 전용 계정 권장)')), user,
     labelFor(pass, hostId ? t('비밀번호 (다시 입력)') : t('비밀번호')), pass,
-    pinBox, err,
-    h('div', { class: 'actions' },
+    pinBox,
+    h('div', { class: 'actions' }, err,
       h('button', { class: 'btn', type: 'button', text: t('취소'), onclick: closeModal }), btn),
   );
   showModal(form);
@@ -920,17 +998,21 @@ const color = n => {
 
 // histGaps inserts a null row wherever stored rows are more than two steps
 // apart (host off, agent or server down), so charts show the hole instead of
-// a straight line across it. keys are the columns that are plotted.
+// a straight line across it. One missing step can be a late sample; one
+// missing day cannot (1.5: a day has 25 hours when the clocks change). The row
+// stands in the middle of the hole, so that the pointer finds the values at
+// its edges, and on a step, where other hosts have their rows. keys are the
+// columns that are plotted.
 function histGaps(d, keys) {
   const step = d?.step;
   if (!step || !d.ts?.length) return d;
-  const out = { ...d, ts: [] };
+  const out = { ...d, ts: [] }, max = (step >= DAY ? 1.5 : 2) * step;
   for (const k of keys) out[k] = [];
+  const hole = ts => { out.ts.push(ts); for (const k of keys) out[k].push(null); };
+  if (d.ts.length === 1) hole(d.ts[0] - step); // uPlot gives a single time an axis of 1000 days
   d.ts.forEach((ts, i) => {
-    if (i && ts - d.ts[i - 1] > 2 * step) {
-      out.ts.push(d.ts[i - 1] + step);
-      for (const k of keys) out[k].push(null);
-    }
+    const gap = i ? ts - d.ts[i - 1] : 0;
+    if (gap > max) hole(d.ts[i - 1] + Math.round(gap / step / 2) * step);
     out.ts.push(ts);
     for (const k of keys) out[k].push(d[k]?.[i] ?? null);
   });
@@ -971,6 +1053,26 @@ function legendTime(v) {
   const d = new Date(v * 1000);
   return `${d.getMonth() + 1}/${d.getDate()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
+// legendDay is the date of a point that stands for a day (the 1-year range).
+// It begins at midnight where the server is, and the browser may be anywhere:
+// 13 hours later UTC has the server's date, from UTC-10 to UTC+13.
+function legendDay(v) {
+  const d = new Date((v + 13 * HOUR) * 1000);
+  return `${d.getUTCFullYear()}/${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+}
+
+// lonePoints finds the values with a gap on both sides. A line needs two
+// points, so without a dot they are invisible, and a host that runs one day
+// a week has an empty chart. (undefined is no gap, see joinTables.)
+function lonePoints(u, si) {
+  const y = u.data[si], out = [];
+  let run = 0, at = 0;
+  for (let i = 0; i <= y.length; i++) {
+    if (i < y.length && y[i] === undefined) continue;
+    if (y[i] == null) { if (run === 1) out.push(at); run = 0; } else { run++; at = i; }
+  }
+  return out.length ? out : null;
+}
 
 // Axis steps. Bytes are shown in units of 1024, so only steps of 1024ⁿ give
 // round labels (5 MB/s, not 4.8 MB/s), and 512, not 500, leads over to the
@@ -980,8 +1082,9 @@ const BYTE_STEPS = [0, 1, 2, 3, 4, 5].flatMap(e => [1, 2, 5, 10, 20, 50, 100, 20
 // Time: uPlot goes from 1 to 5 minutes, which left narrow live charts with one
 // or two labels, and below 1 s, which repeated them.
 const MIN = 60, HOUR = 3600, DAY = 86400;
+const DAY_STEPS = [1, 2, 3, 4, 5, 7, 10, 15, 30, 60, 90, 120, 180, 365].map(d => d * DAY);
 const TIME_STEPS = [1, 2, 5, 10, 20, 30, MIN, 2 * MIN, 5 * MIN, 10 * MIN, 20 * MIN, 30 * MIN, HOUR, 2 * HOUR, 3 * HOUR, 4 * HOUR, 6 * HOUR, 8 * HOUR, 12 * HOUR,
-  ...[1, 2, 3, 4, 5, 7, 10, 15, 30, 60, 90, 120, 180, 365].map(d => d * DAY)];
+  ...DAY_STEPS];
 // Room for a label: "18:05", or "18:05:30" where steps get shorter than a minute.
 const timeSpace = (u, i, min, max, dim) => 30 * dim / (max - min) >= 44 ? 58 : 44;
 const WHOLE_STEPS = [1, 2, 5, 10, 20, 25, 50, ...[2, 3, 4, 5, 6].flatMap(e => [1, 2, 5].map(n => n * 10 ** e))];
@@ -1002,16 +1105,17 @@ function makeChart(el, series, yFmt, yRange) {
   // chart (.pointing). One line needs no legend: the title names it.
   const box = el.parentElement;
   box?.classList.toggle('one-line', series.length === 1);
+  let days = false; // the points are days
   const opts = {
     width: el.clientWidth || 400,
     height: 180,
-    cursor: { drag: { x: false, y: false } },
+    cursor: { drag: { x: false, y: false }, points: { size: 6 } }, // otherwise the size of the lone dots
     legend: { live: true },
     hooks: { setCursor: [u => box?.classList.toggle('pointing', u.cursor.idx != null)] },
     scales: { x: { time: true }, y: Array.isArray(yRange) ? { range: yRange } : { range: (u, min, max) => [0, Math.max(max, floor) * 1.1] } },
-    axes: [{ ...axis, values: timeAxis, incrs: TIME_STEPS, space: timeSpace, size: (u, vals) => vals?.some(v => v?.includes('\n')) ? 46 : 30 },
+    axes: [{ ...axis, values: timeAxis, incrs: () => days ? DAY_STEPS : TIME_STEPS, space: timeSpace, size: (u, vals) => vals?.some(v => v?.includes('\n')) ? 46 : 30 },
       { ...axis, size: 70, space: 26, incrs: steps, values: (u, vals) => vals.map(yLabel) }],
-    series: [{ label: t('시각'), value: (u, v) => legendTime(v) },
+    series: [{ label: t('시각'), value: (u, v) => v != null && days ? legendDay(v) : legendTime(v) },
       ...series.map((s, i) => ({
         label: s.label,
         stroke: s.color || (i === 0 ? color('--c1') : color('--c2')),
@@ -1019,14 +1123,17 @@ function makeChart(el, series, yFmt, yRange) {
         dash: s.faint ? [3, 3] : undefined,
         fill: s.fill ? color(i === 0 ? '--c1-fill' : '--c2-fill') : undefined,
         spanGaps: false,
-        points: { show: false },
+        points: { show: false, filter: lonePoints, size: 4, width: 0, fill: s.color || (i === 0 ? color('--c1') : color('--c2')) },
         value: (u, v) => yFmt(v),
       }))],
   };
   const u = new uPlot(opts, [[], ...series.map(() => [])], el);
   const ro = new ResizeObserver(() => u.setSize({ width: el.clientWidth, height: 180 }));
   ro.observe(el);
-  return { u, destroy() { ro.disconnect(); u.destroy(); } };
+  return {
+    set(data, range) { days = range === '1y'; u.setData(data); },
+    destroy() { ro.disconnect(); u.destroy(); },
+  };
 }
 
 // factList is the "label value" line under a detail page's title. set()
@@ -1109,21 +1216,17 @@ async function pageHost(id) {
   const skewBox = h('div', { class: 'warn-box', hidden: true });
   $app.append(alertBox, skewBox);
 
-  async function rename() {
-    const name = prompt(t('새 이름'), title.textContent);
-    if (!name || !name.trim()) return;
-    try { await api('PATCH', `/api/hosts/${id}`, { name: name.trim() }); title.textContent = name.trim(); }
-    catch (e) { alert(e.message); }
+  function rename() {
+    askText(t('이름 변경'), t('새 이름'), title.textContent, t('저장'),
+      async name => { await api('PATCH', `/api/hosts/${id}`, { name }); setText(title, name); });
   }
-  async function rotateKey() {
-    if (!confirm(t('"{name}"의 비밀키를 새로 발급할까요?\n에이전트가 다음 전송 때 새 키를 받아 저장하고, 그 순간부터 이전 키는 쓸 수 없습니다. 재설치는 필요 없습니다.\n유출된 키의 사본은 이것으로 막히지만, 누군가 그 키로 이미 전송하고 있다면 새 키를 먼저 받아 갈 수 있습니다. 침해가 의심되면 호스트를 삭제하고 다시 등록하세요.', { name: title.textContent }))) return;
-    try { await api('POST', `/api/hosts/${id}/rotate-key`); showKey(true); }
-    catch (e) { alert(e.message); }
+  function rotateKey() {
+    ask(t('"{name}"의 비밀키를 새로 발급할까요?\n에이전트가 다음 전송 때 새 키를 받아 저장하고, 그 순간부터 이전 키는 쓸 수 없습니다. 재설치는 필요 없습니다.\n유출된 키의 사본은 이것으로 막히지만, 누군가 그 키로 이미 전송하고 있다면 새 키를 먼저 받아 갈 수 있습니다. 침해가 의심되면 호스트를 삭제하고 다시 등록하세요.', { name: title.textContent }),
+      t('비밀키 재발급'), async () => { await api('POST', `/api/hosts/${id}/rotate-key`); showKey(true); });
   }
-  async function remove() {
-    if (!confirm(t('"{name}"를 삭제할까요?\n기록도 모두 지워지고, 이 호스트의 에이전트는 다시 등록해야 합니다.', { name: title.textContent }))) return;
-    try { await api('DELETE', `/api/hosts/${id}`); go('/'); }
-    catch (e) { alert(e.message); }
+  function remove() {
+    ask(t('"{name}"를 삭제할까요?\n기록도 모두 지워지고, 이 호스트의 에이전트는 다시 등록해야 합니다.', { name: title.textContent }),
+      t('삭제'), async () => { await api('DELETE', `/api/hosts/${id}`); if (!stale(gen)) go('/'); }, true);
   }
 
   // ---- facts & stats (built once; renderDetail only changes their text)
@@ -1140,6 +1243,7 @@ async function pageHost(id) {
     { key: 'net', title: t('네트워크'), yFmt: fmt.rate, yRange: 10240, series: [{ label: t('수신'), fill: true }, { label: t('송신') }] },
     { key: 'disk', title: t('디스크 I/O'), yFmt: fmt.rate, yRange: 10240, series: [{ label: t('읽기'), fill: true }, { label: t('쓰기') }] },
     { key: 'temp', title: t('CPU 온도'), yFmt: fmt.temp, series: [{ label: t('온도') }] },
+    { key: 'power', title: t('전력'), yFmt: fmt.watts, yRange: 5, series: [{ label: t('전력'), fill: true }] },
   ];
   const charts = {};
   const chartGrid = h('div', { class: 'charts' });
@@ -1152,6 +1256,10 @@ async function pageHost(id) {
     charts[d.key] = { ...d, wrap, now, c: makeChart(box, d.series, d.yFmt, d.yRange) };
     cleanups.push(() => charts[d.key].c.destroy());
   }
+  // Not every machine has these sensors: refreshCharts decides when the recent
+  // values are here, until then the last sample does.
+  showEl(charts.temp.wrap, detail.sample?.temp_cpu != null);
+  showEl(charts.power.wrap, detail.sample?.power_w != null);
 
   // ---- cores, disks, nics, sensors
   const coresEl = h('div');
@@ -1223,7 +1331,7 @@ async function pageHost(id) {
 
 
   // ---- live buffers
-  const live = { ts: [], cpu: [], mem: [], temp: [], rx: [], tx: [], dr: [], dw: [] };
+  const live = { ts: [], cpu: [], mem: [], temp: [], power: [], rx: [], tx: [], dr: [], dw: [] };
   let lastTS = 0;
 
   function pushLive(s) {
@@ -1232,7 +1340,8 @@ async function pageHost(id) {
     lastTS = s.ts;
     liveGap(live, t);
     live.ts.push(t); live.cpu.push(s.cpu); live.mem.push(memPct(s.mem_used, memTotal));
-    live.temp.push(s.temp_cpu ?? null); live.rx.push(s.net_rx); live.tx.push(s.net_tx);
+    live.temp.push(s.temp_cpu ?? null); live.power.push(s.power_w ?? null);
+    live.rx.push(s.net_rx); live.tx.push(s.net_tx);
     live.dr.push(s.disk_r); live.dw.push(s.disk_w);
     trimWindow(live, t);
   }
@@ -1243,14 +1352,14 @@ async function pageHost(id) {
     let r;
     try { r = await api('GET', `/api/hosts/${id}/recent`); } catch (_) { return; } // charts start empty
     if (!r?.ts) return;
-    r.ts.forEach((ts, i) => pushLive({ ts, cpu: r.cpu[i], mem_used: r.mem[i], temp_cpu: r.temp?.[i],
+    r.ts.forEach((ts, i) => pushLive({ ts, cpu: r.cpu[i], mem_used: r.mem[i], temp_cpu: r.temp?.[i], power_w: r.power?.[i],
       net_rx: r.net_rx?.[i], net_tx: r.net_tx?.[i], disk_r: r.disk_r?.[i], disk_w: r.disk_w?.[i] }));
   }
   await seedLive();
   if (stale(gen)) { cleanups.forEach(fn => fn()); return; }
 
   // ---- history
-  const HIST_KEYS = ['cpu', 'mem', 'net_rx', 'net_tx', 'disk_r', 'disk_w', 'temp'];
+  const HIST_KEYS = ['cpu', 'mem', 'net_rx', 'net_tx', 'disk_r', 'disk_w', 'temp', 'power'];
   let hist = null, histSeq = 0;
   async function loadHistory() {
     // A slow answer for a range the user has already left must not be drawn.
@@ -1264,13 +1373,14 @@ async function pageHost(id) {
   }
 
   function refreshCharts() {
-    const set = (key, data) => charts[key].c.u.setData(data);
+    const set = (key, data) => charts[key].c.set(data, range);
     if (range === 'live') {
       set('cpu', [live.ts, live.cpu]);
       set('mem', [live.ts, live.mem]);
       set('net', [live.ts, live.rx, live.tx]);
       set('disk', [live.ts, live.dr, live.dw]);
       set('temp', [live.ts, live.temp]);
+      set('power', [live.ts, live.power]);
     } else {
       // Nothing yet (loading) or a failed load: empty charts, never another range's data.
       const c = k => hist?.[k] || [];
@@ -1279,9 +1389,10 @@ async function pageHost(id) {
       set('net', [c('ts'), c('net_rx'), c('net_tx')]);
       set('disk', [c('ts'), c('disk_r'), c('disk_w')]);
       set('temp', [c('ts'), c('temp')]);
-      if (!hist) return; // keep the temperature chart's visibility while loading
+      set('power', [c('ts'), c('power')]);
+      if (!hist) return; // loading: the charts below stay shown or hidden as they are
     }
-    showEl(charts.temp.wrap, (range === 'live' ? live.temp : hist.temp || []).some(v => v != null));
+    for (const k of ['temp', 'power']) showEl(charts[k].wrap, (range === 'live' ? live[k] : hist[k] || []).some(v => v != null));
   }
 
   function setRange(k) {
@@ -1333,7 +1444,7 @@ async function pageHost(id) {
     for (const c of Object.values(charts)) {
       const last = { cpu: s && fmt.pct(s.cpu), mem: s && fmt.pct(memPct(s.mem_used, memTotal)),
         net: s && `↓${fmt.rate(s.net_rx)} ↑${fmt.rate(s.net_tx)}`, disk: s && `R ${fmt.rate(s.disk_r)} W ${fmt.rate(s.disk_w)}`,
-        temp: s && fmt.temp(s.temp_cpu) }[c.key];
+        temp: s && fmt.temp(s.temp_cpu), power: s && fmt.watts(s.power_w) }[c.key];
       setText(c.now, range === 'live' && last ? last : '');
     }
 
@@ -1663,11 +1774,8 @@ function pageDocker(only) {
     const table = containerTable(x.id);
     const removeBtn = h('button', {
       class: 'btn danger small', text: t('제거'),
-      async onclick() {
-        if (!confirm(t('"{name}"의 Docker 수집을 멈추고 목록에서 뺄까요?\n지금까지의 컨테이너 기록은 남습니다.', { name: name.textContent }))) return;
-        try { await api('PUT', `/api/hosts/${x.id}/docker`, { enabled: false }); }
-        catch (e) { alert(e.message); }
-      },
+      onclick: () => ask(t('"{name}"의 Docker 수집을 멈추고 목록에서 뺄까요?\n지금까지의 컨테이너 기록은 남습니다.', { name: name.textContent }),
+        t('제거'), () => api('PUT', `/api/hosts/${x.id}/docker`, { enabled: false }), true),
     });
     const el = h('div', { class: 'panel' },
       h('div', { class: 'panel-head' }, dot, h('h2', { class: 'host' }, name), count, h('span', { class: 'spacer' }), use, removeBtn), err, table.el);
@@ -1719,7 +1827,7 @@ function pageDocker(only) {
 async function openDockerModal() {
   let hosts;
   try { hosts = await api('GET', '/api/hosts'); }
-  catch (e) { alert(e.message); return; }
+  catch (e) { notice(e.message); return; }
   const agents = hosts.filter(x => x.source !== 'synology');
   const rank = x => x.docker_on ? 2 : x.docker ? 0 : 1;
   agents.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -1751,8 +1859,7 @@ async function openDockerModal() {
       h('h1', { text: t('Docker 추가') }),
       h('p', { class: 'muted', text: t('컨테이너를 볼 호스트를 고르세요. 에이전트가 Docker를 감지한 호스트만 추가할 수 있습니다. 추가하면 몇 초 안에 수집을 시작하고, 따로 설치하거나 포트를 열 필요는 없습니다.') }),
       agents.length ? tbl(h('tbody'), body) : h('div', { class: 'empty' }, t('에이전트를 설치한 호스트가 없습니다. 먼저 "호스트 추가"로 연결하세요.')),
-      err,
-      h('div', { class: 'actions' },
+      h('div', { class: 'actions' }, err,
         h('button', { class: 'btn', text: t('닫기'), onclick: closeModal }))));
 }
 
@@ -1854,7 +1961,7 @@ async function pageContainer(id, name) {
     refreshCharts();
   }
   function refreshCharts() {
-    const set = (k, data) => charts[k].c.u.setData(data);
+    const set = (k, data) => charts[k].c.set(data, range);
     if (range === 'live') {
       set('cpu', [live.ts, live.cpu]); set('mem', [live.ts, live.mem]);
       set('net', [live.ts, live.rx, live.tx]); set('blk', [live.ts, live.br, live.bw]);
@@ -1937,6 +2044,50 @@ const HOST_METRICS = ['cpu', 'mem', 'temp', 'power', 'net_rx', 'net_tx', 'disk_r
 const CTR_METRICS = ['cpu', 'mem', 'net_rx', 'net_tx', 'blk_r', 'blk_w'];
 const DASH_COLS = ['cpu', 'mem', 'temp', 'power', 'net_rx', 'net_tx', 'disk_r', 'disk_w', 'blk_r', 'blk_w'];
 
+// Columns of the six-column grid a widget takes: fewer fit side by side in a
+// narrow window.
+const dashPhone = matchMedia('(max-width: 720px)'), dashTablet = matchMedia('(max-width: 1000px)');
+const dashCols = size => dashPhone.matches ? 6 : dashTablet.matches ? (size > 3 ? 6 : 3) : size;
+
+// placeWidgets puts widgets, in their order, into rows of six columns. A
+// chart is about twice as tall as a number, so beside a chart the numbers go
+// on in a second line, from the left, before the next row begins. Two numbers
+// ahead of a chart stack as well if the three then fill the row exactly. Rows
+// of "number, its chart" stay such rows: a number that fills a row with the
+// chart after it begins that row instead of going under the number above.
+// items: [{ chart, cols }]. Returns the grid lines: [{ row, rows, col, cols }].
+function placeWidgets(items) {
+  const out = [];
+  let first = 1; // grid row of the current row's upper line
+  let row = [], end = 0, low = -1; // its widgets; the next free column of the upper line, and of the lower one (-1: not used)
+  const put = (it, col, line) => { const p = { ...it, row: first + line, rows: 1, col: col + 1 }; row.push(p); out.push(p); };
+  const close = () => {
+    if (low >= 0) for (const p of row) if (p.chart) p.rows = 2;
+    first += low >= 0 ? 2 : 1;
+    row = []; end = 0; low = -1;
+  };
+  // The first gap of the lower line that is wide enough, or -1. Charts reach down into it.
+  const gap = cols => {
+    if (!row.some(p => p.chart)) return -1;
+    for (let c = Math.max(low, 0); c + cols <= 6; c++) if (!row.some(p => p.chart && p.col - 1 < c + cols && c < p.col - 1 + p.cols)) return c;
+    return -1;
+  };
+  for (const [i, it] of items.entries()) {
+    if (it.chart && end < 6 && end + it.cols > 6 && row.length === 2 && !row.some(p => p.chart) && Math.max(row[0].cols, row[1].cols) + it.cols === 6) {
+      row[1].col = 1; row[1].row = first + 1;
+      low = row[1].cols; end = 6 - it.cols;
+    }
+    const next = items[i + 1], pair = next?.chart && row.length && !row[0].chart && it.cols + next.cols === 6;
+    const under = it.chart || pair || end + it.cols <= 6 ? -1 : gap(it.cols);
+    if (under >= 0) { put(it, under, 1); low = under + it.cols; end = 6; continue; } // the upper line is closed: reading order
+    if (end + it.cols > 6) close();
+    put(it, end, 0);
+    end += it.cols;
+  }
+  close();
+  return out;
+}
+
 const tKey = x => x.ctr ? `${x.host}\u0000${x.ctr}` : x.host;
 const metricFmt = (m, ctr) => (ctr && DASH_METRICS[m].ctrFmt) || DASH_METRICS[m].fmt;
 const newWidgetID = () => Math.random().toString(36).slice(2, 10) || 'w';
@@ -1947,12 +2098,8 @@ async function pageDashboards() {
   try { list = await api('GET', '/api/dashboards'); }
   catch (e) { if (!stale(gen)) $app.append(h('div', { class: 'empty', text: e.message })); return; }
   if (stale(gen)) return;
-  async function create() {
-    const name = prompt(t('새 대시보드 이름'), t('새 대시보드'));
-    if (!name || !name.trim()) return;
-    try { const d = await api('POST', '/api/dashboards', { name: name.trim() }); go(`/dashboards/${d.id}?edit=1`); }
-    catch (e) { alert(e.message); }
-  }
+  const create = () => askText(t('새 대시보드'), t('이름'), t('새 대시보드'), t('만들기'),
+    async name => { const d = await api('POST', '/api/dashboards', { name }); if (!stale(gen)) go(`/dashboards/${d.id}?edit=1`); });
   $app.append(h('div', { class: 'page-head' }, h('h1', { text: t('대시보드') }), h('span', { class: 'spacer' }),
     h('button', { class: 'btn primary', text: t('새 대시보드'), onclick: create })));
   if (!list.length) {
@@ -1994,30 +2141,28 @@ async function pageDashboard(id) {
   $app.append(empty, grid);
   document.title = `${dash.name} · Monitoring`;
 
-  async function save(next) {
-    try { dash = await api('PUT', `/api/dashboards/${id}`, next); }
-    catch (e) { alert(e.message); }
-    if (stale(gen)) return; // left the page meanwhile: build() would start charts nobody stops
-    build();
+  async function save(next) { dash = await api('PUT', `/api/dashboards/${id}`, next); }
+  function rename() {
+    askText(t('이름 변경'), t('새 이름'), dash.name, t('저장'), async name => {
+      await save({ name, widgets: dash.widgets });
+      if (stale(gen)) return;
+      setText(title, dash.name);
+      document.title = `${dash.name} · Monitoring`;
+    });
   }
-  async function rename() {
-    const name = prompt(t('새 이름'), dash.name);
-    if (!name || !name.trim()) return;
-    await save({ name: name.trim(), widgets: dash.widgets });
-    setText(title, dash.name);
-    document.title = `${dash.name} · Monitoring`;
+  function remove() {
+    ask(t('대시보드 "{name}"를 삭제할까요?', { name: dash.name }), t('삭제'),
+      async () => { await api('DELETE', `/api/dashboards/${id}`); if (!stale(gen)) go('/dashboards'); }, true);
   }
-  async function remove() {
-    if (!confirm(t('대시보드 "{name}"를 삭제할까요?', { name: dash.name }))) return;
-    try { await api('DELETE', `/api/dashboards/${id}`); go('/dashboards'); }
-    catch (e) { alert(e.message); }
+  async function setWidgets(ws) {
+    await save({ name: dash.name, widgets: ws });
+    if (!stale(gen)) build(); // on another page it would start charts that nobody stops
   }
-  const setWidgets = ws => save({ name: dash.name, widgets: ws });
   function move(i, by) {
     const ws = [...dash.widgets], j = i + by;
     if (j < 0 || j >= ws.length) return;
     [ws[i], ws[j]] = [ws[j], ws[i]];
-    setWidgets(ws);
+    setWidgets(ws).catch(e => notice(e.message));
   }
 
   // ---- data: live buffers per target, filled from /recent and the stream
@@ -2133,7 +2278,7 @@ async function pageDashboard(id) {
     const el = h('div', { class: 'chart-box' }, head, box);
     const c = makeChart(box, series, ctr ? (def.ctrFmt ? fmt.bytes : def.axis) : def.axis, ctr ? def.ctrRange ?? def.range : def.range);
     cleanups.push(() => c.destroy());
-    let hist = null, timer = null, seq = 0;
+    let timer = null, seq = 0;
     async function load() {
       const my = ++seq;
       const keys = [w.metric];
@@ -2147,18 +2292,17 @@ async function pageDashboard(id) {
         } catch (_) { return [[], []]; }
       }));
       if (my !== seq) return;
-      hist = joinTables(tables);
-      c.u.setData(hist);
+      c.set(joinTables(tables), w.range);
       timer = setTimeout(load, w.range === '1h' ? 30000 : 120000);
     }
-    if (w.range !== 'live') { c.u.setData([[], ...w.targets.map(() => [])]); load(); }
+    if (w.range !== 'live') { c.set([[], ...w.targets.map(() => [])]); load(); }
     cleanups.push(() => { seq++; clearTimeout(timer); });
     return {
       el,
       live: w.range === 'live',
       update() {
         if (w.range === 'live') {
-          c.u.setData(joinTables(w.targets.map(x => { const b = bufs.get(tKey(x)); return b ? [b.ts, b[w.metric]] : [[], []]; })));
+          c.set(joinTables(w.targets.map(x => { const b = bufs.get(tKey(x)); return b ? [b.ts, b[w.metric]] : [[], []]; })));
         }
         setText(now, !many && w.range === 'live' ? yFmt(currentValue(w.metric, w.targets[0])) : '');
       },
@@ -2179,24 +2323,36 @@ async function pageDashboard(id) {
     grid.replaceChildren(...dash.widgets.map((w, i) => {
       const ui = w.type === 'tile' ? tileWidget(w) : lineWidget(w);
       widgetsUI.push(ui);
-      const cell = h('div', { class: `dash-cell w-${w.size} ${w.type}`, 'data-i': i }, ui.el);
+      const cell = h('div', { class: `dash-cell ${w.type}`, 'data-i': i }, ui.el);
       if (editing) {
         cell.draggable = true;
         cell.append(h('div', { class: 'dash-tools' },
           h('button', { class: 'btn small', type: 'button', text: '←', title: t('앞으로'), 'aria-label': t('앞으로'), disabled: i === 0, onclick: () => move(i, -1) }),
           h('button', { class: 'btn small', type: 'button', text: '→', title: t('뒤로'), 'aria-label': t('뒤로'), disabled: i === dash.widgets.length - 1, onclick: () => move(i, 1) }),
-          h('button', { class: 'btn small', type: 'button', text: t('수정'), onclick: () => openWidgetModal(i) }),
-          h('button', { class: 'btn small danger', type: 'button', text: t('삭제'), onclick: () => {
-            if (confirm(t('이 위젯을 삭제할까요?'))) setWidgets(dash.widgets.filter((_, j) => j !== i));
-          } })));
+          h('button', { class: 'btn small', type: 'button', text: t('수정'), onclick: () => openWidgetModal(w) }),
+          h('button', { class: 'btn small danger', type: 'button', text: t('삭제'), onclick: () =>
+            ask(`${t('이 위젯을 삭제할까요?')}\n${autoTitle(w)}`, t('삭제'), () => setWidgets(dash.widgets.filter(x => x.id !== w.id)), true) })));
       }
       return cell;
     }));
+    arrange();
     seedAll().then(() => { if (!stale(gen)) updateAll(); });
     reconnect();
     updateAll();
   }
   function updateAll() { for (const ui of widgetsUI) ui.update(); }
+  // arrange gives every cell its place, again when the window crosses a width
+  // at which widgets take more or fewer columns.
+  function arrange() {
+    const places = placeWidgets(dash.widgets.map(w => ({ chart: w.type === 'line', cols: dashCols(w.size) })));
+    const tall = new Set(places.filter(p => p.rows === 2).map(p => p.row)); // rows with a second line
+    places.forEach((p, i) => {
+      const cell = grid.children[i];
+      cell.style.gridArea = `${p.row} / ${p.col} / span ${p.rows} / span ${p.cols}`;
+      cell.classList.toggle('stacked', !p.chart && (tall.has(p.row) || tall.has(p.row - 1)));
+    });
+  }
+  for (const m of [dashPhone, dashTablet]) m.addEventListener?.('change', arrange);
 
   // Drag to reorder (edit mode); the arrow buttons do the same by keyboard.
   let dragFrom = null;
@@ -2211,7 +2367,7 @@ async function pageDashboard(id) {
     const ws = [...dash.widgets];
     const [w] = ws.splice(from, 1);
     ws.splice(+c.dataset.i, 0, w);
-    setWidgets(ws);
+    setWidgets(ws).catch(e => notice(e.message));
   });
 
   // ---- stream: the overview always, the Docker view only for containers
@@ -2247,8 +2403,7 @@ async function pageDashboard(id) {
   }
 
   // ---- widget editor
-  async function openWidgetModal(index) {
-    const old = index == null ? null : dash.widgets[index];
+  async function openWidgetModal(old) { // null: a new widget
     const agents = [...hostsById.values()].sort((a, b) => a.name.localeCompare(b.name) || (a.id < b.id ? -1 : 1));
     // Containers: the names each Docker host reports now, plus the ones
     // this widget already uses (a stopped container stays pickable).
@@ -2257,88 +2412,85 @@ async function pageDashboard(id) {
       try { (await api('GET', `/api/hosts/${x.id}`)).sample?.containers?.forEach(c => ctrs.push({ host: x.id, ctr: c.name, run: c.state === 'running' })); }
       catch (_) { /* host gone meanwhile */ }
     }));
+    if (stale(gen)) return;
     for (const x of old?.targets || []) if (x.ctr && !ctrs.some(y => tKey(y) === tKey(x))) ctrs.push(x);
     ctrs.sort((a, b) => a.ctr.localeCompare(b.ctr) || targetName(a).localeCompare(targetName(b)));
 
     let type = old?.type || 'line', kind = old?.targets[0]?.ctr ? 'ctr' : 'host';
     const picked = new Set((old?.targets || []).map(tKey));
+    const choices = () => kind === 'ctr' ? ctrs : agents.map(x => ({ host: x.id }));
     const titleIn = h('input', { type: 'text', maxlength: 64, value: old?.title || '', placeholder: t('비우면 자동') });
-    const metricSel = h('select', { class: 'field-select' });
-    const rangeSel = h('select', { class: 'field-select' }, RANGES.map(([k, label]) => h('option', { value: k, text: label })));
+    const select = items => h('select', { class: 'field-select' }, items.map(([k, label]) => h('option', { value: k, text: label })));
+    const metricSel = select([]), rangeSel = select(RANGES), sizeSel = select(DASH_SIZES);
     rangeSel.value = old?.range || 'live';
-    const sizeSel = h('select', { class: 'field-select' }, DASH_SIZES.map(([k, label]) => h('option', { value: k, text: label })));
-    const targetBox = h('div', { class: 'dash-targets' });
+    sizeSel.value = String(old?.size || 3);
+    const typeRow = segmented(t('형태'), [['line', t('그래프')], ['tile', t('숫자')]], () => type, k => { type = k; draw(); });
+    const kindRow = segmented(t('대상'), [['host', t('호스트')], ['ctr', t('컨테이너'), !ctrs.length]], () => kind,
+      k => { if (k !== kind) picked.clear(); kind = k; draw(); });
+    const targetBox = h('div', { class: 'dash-targets', role: 'group', 'aria-label': t('대상') });
     const countHint = h('div', { class: 'field-hint' });
-    const err = h('div', { class: 'error' });
-    const rangeField = h('div', {}, labelFor(rangeSel, t('기간')), rangeSel);
-    const typeSeg = h('div', { class: 'ranges' });
-    const kindSeg = h('div', { class: 'ranges' });
+    const stackHint = h('div', { class: 'field-hint', text: t('그래프 옆의 숫자 위젯은 윗줄이 차면 아랫줄에 이어서 놓입니다.') });
+    const actions = dialogActions(t('저장')), err = actions.firstChild;
+    const field = (label, el, cls) => h('div', { class: cls }, labelFor(el, label), el);
+    const rangeField = field(t('기간'), rangeSel);
 
+    function count() {
+      err.textContent = ''; // about the choice before this one
+      setText(countHint, type === 'line' ? t('{n}개 선택 (최대 {max}개, 둘 이상이면 한 그래프에 겹쳐 그립니다)', { n: picked.size, max: DASH_MAX_TARGETS }) : '');
+      countHint.classList.toggle('crit', type === 'line' && picked.size > DASH_MAX_TARGETS);
+    }
+    // draw follows the type and the kind of target. Ticking a target only
+    // counts: a rebuilt list would drop the keyboard focus and the scroll position.
     function draw() {
-      typeSeg.replaceChildren(...[['line', t('그래프')], ['tile', t('숫자')]].map(([k, label]) =>
-        h('button', { type: 'button', text: label, class: type === k ? 'active' : '', 'aria-pressed': String(type === k), onclick: () => { type = k; draw(); } })));
-      kindSeg.replaceChildren(...[['host', t('호스트')], ['ctr', t('컨테이너')]].map(([k, label]) =>
-        h('button', { type: 'button', text: label, class: kind === k ? 'active' : '', 'aria-pressed': String(kind === k), disabled: k === 'ctr' && !ctrs.length,
-          onclick: () => { if (kind !== k) { kind = k; picked.clear(); } draw(); } })));
       const keys = kind === 'ctr' ? CTR_METRICS : HOST_METRICS;
-      const cur = keys.includes(metricSel.value) ? metricSel.value : keys.includes(old?.metric) ? old.metric : keys[0];
+      const cur = [metricSel.value, old?.metric, keys[0]].find(k => keys.includes(k));
       metricSel.replaceChildren(...keys.map(k => h('option', { value: k, text: DASH_METRICS[k].label })));
       metricSel.value = cur;
       showEl(rangeField, type === 'line');
+      showEl(countHint, type === 'line');
+      showEl(stackHint, type === 'tile');
       if (type === 'tile' && picked.size > 1) { const first = [...picked][0]; picked.clear(); picked.add(first); }
-      const items = kind === 'ctr' ? ctrs : agents.map(x => ({ host: x.id }));
-      targetBox.replaceChildren(...items.map(x => {
+      targetBox.replaceChildren(...choices().map(x => {
         const key = tKey(x);
         const input = h('input', { type: type === 'tile' ? 'radio' : 'checkbox', name: 'dash-target', checked: picked.has(key),
           onchange: () => {
             if (type === 'tile') picked.clear();
             if (input.checked) picked.add(key); else picked.delete(key);
-            draw();
+            count();
           } });
-        const hx = hostsById.get(x.host);
-        const st = !hx?.online ? '' : x.ctr && !x.run ? 'idle' : 'on';
+        const st = !hostsById.get(x.host)?.online ? '' : x.ctr && !x.run ? 'idle' : 'on';
         return h('label', { class: 'dash-target' }, input, h('span', { class: `status ${st}` }), h('span', { text: targetName(x) }));
       }));
-      if (!items.length) targetBox.append(h('div', { class: 'muted', text: t('고를 수 있는 대상이 없습니다') }));
-      setText(countHint, type === 'line' ? t('{n}개 선택 (최대 {max}개, 둘 이상이면 한 그래프에 겹쳐 그립니다)', { n: picked.size, max: DASH_MAX_TARGETS }) : '');
-      countHint.classList.toggle('crit', type === 'line' && picked.size > DASH_MAX_TARGETS);
+      if (!targetBox.children.length) targetBox.append(h('div', { class: 'muted', text: t('고를 수 있는 대상이 없습니다') }));
+      count();
     }
-    sizeSel.value = String(old?.size || 3);
     draw();
-    if (!old) sizeSel.value = '3';
 
     const form = h('form', {
       class: 'modal',
       onsubmit(e) {
         e.preventDefault();
-        const all = kind === 'ctr' ? ctrs : agents.map(x => ({ host: x.id }));
-        const targets = all.filter(x => picked.has(tKey(x))).map(x => x.ctr ? { host: x.host, ctr: x.ctr } : { host: x.host });
+        const targets = choices().filter(x => picked.has(tKey(x))).map(x => x.ctr ? { host: x.host, ctr: x.ctr } : { host: x.host });
         if (!targets.length) { err.textContent = t('대상을 하나 이상 고르세요'); return; }
         if (type === 'line' && targets.length > DASH_MAX_TARGETS) { err.textContent = t('한 그래프의 대상은 최대 {n}개입니다', { n: DASH_MAX_TARGETS }); return; }
         const w = { id: old?.id || newWidgetID(), type, title: titleIn.value.trim(), metric: metricSel.value,
           range: type === 'line' ? rangeSel.value : '', size: +sizeSel.value, targets };
-        const ws = [...dash.widgets];
-        if (old) ws[index] = w; else ws.push(w);
-        closeModal();
-        setWidgets(ws);
+        submitDialog(form, () => setWidgets(old ? dash.widgets.map(x => x.id === old.id ? w : x) : [...dash.widgets, w]));
       },
     },
       h('h1', { text: old ? t('위젯 수정') : t('위젯 추가') }),
-      h('label', { text: t('형태') }), typeSeg,
-      h('label', { text: t('대상') }), kindSeg, targetBox, countHint,
-      labelFor(metricSel, t('지표')), metricSel,
-      rangeField,
-      labelFor(sizeSel, t('크기')), sizeSel,
-      labelFor(titleIn, t('제목 (선택)')), titleIn,
-      err,
-      h('div', { class: 'actions' },
-        h('button', { class: 'btn', type: 'button', text: t('취소'), onclick: closeModal }),
-        h('button', { class: 'btn primary', type: 'submit', text: t('저장') })));
+      typeRow.el, kindRow.el, targetBox, countHint,
+      h('div', { class: 'fields' },
+        field(t('지표'), metricSel), rangeField, field(t('크기'), sizeSel), field(t('제목 (선택)'), titleIn, 'title-field')),
+      stackHint, actions);
     showModal(form);
   }
 
   build();
-  teardown = () => { close?.(); cleanups.splice(0).forEach(fn => fn()); document.title = 'Monitoring'; };
+  teardown = () => {
+    close?.(); cleanups.splice(0).forEach(fn => fn()); document.title = 'Monitoring';
+    for (const m of [dashPhone, dashTablet]) m.removeEventListener?.('change', arrange);
+  };
 }
 
 // joinTables aligns [ts, values] tables of several targets on one time
@@ -2534,12 +2686,11 @@ function pageSettings() {
 
 // displayPanel: language and theme, kept in this browser only.
 function displayPanel() {
+  const theme = segmented(t('테마'), THEMES.map(k => [k, THEME_LABEL[k]]), () => themePref, k => { setTheme(k); syncPrefs(); });
+  prefWidgets.push(theme.draw);
   return h('div', { class: 'panel display-panel' },
     h('h2', { text: t('화면') }),
-    h('div', { class: 'field' }, h('label', { text: t('언어') }),
-      segmented(LANGS, () => LANG, setLang)),
-    h('div', { class: 'field' }, h('label', { text: t('테마') }),
-      segmented(THEMES.map(k => [k, THEME_LABEL[k]]), () => themePref, k => { setTheme(k); syncPrefs(); })),
+    segmented(t('언어'), LANGS, () => LANG, setLang).el, theme.el,
     h('p', { class: 'hint', text: t('이 브라우저에만 저장됩니다.') }));
 }
 
@@ -2558,16 +2709,12 @@ function agentTLSPanel() {
     try { d = await api('GET', '/api/agent-tls'); }
     catch (e) { if (!stale(gen)) box.replaceChildren(h('h2', { text: t('에이전트 통신') }), h('div', { class: 'error', text: e.message })); return; }
     if (stale(gen)) return;
-    const act = async (method, path, ask) => {
-      if (ask && !confirm(ask)) return;
-      try { await api(method, path); } catch (e) { alert(e.message); }
-      load();
-    };
+    // Whatever the answer is, the panel then shows how things stand.
+    const act = (method, path) => api(method, path).finally(() => { load(); });
     // commit switches certificates. The server refuses (409) while agents
-    // lack the new pin and names them; switching anyway needs force, which
-    // is sent only after the user has agreed to cut those agents off.
-    const commit = async (ask, force) => {
-      if (ask && !confirm(ask)) return;
+    // lack the new pin; switching anyway needs force, which is sent only
+    // after the user has agreed to cut those agents off.
+    const commit = async force => {
       try {
         const res = await fetch('/api/agent-tls/commit', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force }),
@@ -2575,10 +2722,9 @@ function agentTLSPanel() {
         const data = await res.json().catch(() => ({}));
         if (res.status === 401) { go('/login'); return; }
         if (res.status === 409 && !force && data.error && data.error !== '준비한 새 인증서가 없습니다') {
-          if (confirm(t('{e}\n\n그래도 전환할까요? 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다.', { e: tServer(data.error) }))) return commit(null, true);
+          ask(`${t('그래도 전환할까요?')}\n${tServer(data.error)}`, t('전환'), () => commit(true), true);
         } else if (!res.ok) throw new Error(tServer(data.error) || t('요청 실패 ({n})', { n: res.status }));
-      } catch (e) { alert(e.message); }
-      load();
+      } finally { load(); }
     };
     const kids = [
       h('h2', { text: t('에이전트 통신') }),
@@ -2592,7 +2738,7 @@ function agentTLSPanel() {
     if (!d.next_pin) {
       kids.push(
         h('p', { class: 'faint', text: t('인증서 키가 유출됐다고 의심될 때 씁니다. 새 인증서를 준비하면 에이전트들이 다음 전송 때 새 지문을 받아 둡니다. 모두 받은 뒤 전환하면 재설치 없이 바뀝니다. 다만 유출된 키로 지금 통신을 가로채고 있는 쪽까지 막지는 못합니다. 그런 정황이 있으면 전환한 뒤 호스트를 삭제하고 에이전트를 다시 등록하세요.') }),
-        h('div', { class: 'row-actions' }, h('button', { class: 'btn', text: t('새 인증서 준비'), onclick: () => act('POST', '/api/agent-tls/next') })));
+        h('div', { class: 'row-actions' }, h('button', { class: 'btn', text: t('새 인증서 준비'), onclick: () => act('POST', '/api/agent-tls/next').catch(e => notice(e.message)) })));
     } else {
       const ready = d.hosts.filter(x => x.ready);
       const waiting = d.hosts.filter(x => !x.ready);
@@ -2602,12 +2748,12 @@ function agentTLSPanel() {
         waiting.length ? h('div', { class: 'field-hint crit' }, t('아직 못 받은 호스트: '),
           ...waiting.flatMap((x, i) => [i ? ', ' : '', h('a', { href: `/hosts/${x.id}`, 'data-link': true, text: x.name + (x.online ? '' : t(' (꺼짐)')) })])) : null,
         h('div', { class: 'row-actions' },
-          h('button', { class: 'btn', text: t('취소'), onclick: () => act('DELETE', '/api/agent-tls/next', t('준비한 새 인증서를 버릴까요?')) }),
+          h('button', { class: 'btn', text: t('취소'), onclick: () => ask(t('준비한 새 인증서를 버릴까요?'), t('버리기'), () => act('DELETE', '/api/agent-tls/next'), true) }),
           h('button', {
             class: waiting.length ? 'btn danger' : 'btn primary', text: t('전환'),
-            onclick: () => commit(waiting.length
+            onclick: () => ask(waiting.length
               ? t('{n}개 호스트가 새 지문을 아직 받지 못했습니다.\n지금 전환하면 그 호스트들은 접속이 끊기고 에이전트를 다시 설치해야 합니다. 전환할까요?', { n: waiting.length })
-              : t('새 인증서로 전환할까요? 이후 새로 설치하는 에이전트는 새 지문을 씁니다.'), waiting.length > 0),
+              : t('새 인증서로 전환할까요? 이후 새로 설치하는 에이전트는 새 지문을 씁니다.'), t('전환'), () => commit(waiting.length > 0), waiting.length > 0),
           })));
       timer = setTimeout(load, 5000);
     }
