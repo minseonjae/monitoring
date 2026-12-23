@@ -119,7 +119,10 @@ if [ ! -f .env ]; then
 	FIRST=1
 fi
 chmod 600 .env
+# The first compose file is the mode. A site may name files of its own after
+# it (docker-compose.yml:/path/network.yml); they are kept.
 SAVED="$(getenv COMPOSE_FILE)"
+SAVED="${SAVED%%:*}"
 if [ -n "$MODE" ]; then
 	# A different mode means a different, empty database: new agent-port
 	# certificate (every agent must be reinstalled) and a new admin account.
@@ -130,7 +133,7 @@ if [ -n "$MODE" ]; then
   수집 포트 인증서가 새로 만들어져 모든 에이전트를 다시 설치해야 하고, 관리자 계정도 다시 만들어야 합니다.
   그래도 바꾸려면: FORCE_SWITCH=1 ./install.sh $MODE"
 	fi
-	setenv COMPOSE_FILE "$FILE"
+	[ "$SAVED" = "$FILE" ] || setenv COMPOSE_FILE "$FILE"
 else
 	FILE="$SAVED"
 	[ -n "$FILE" ] || die ".env에 COMPOSE_FILE이 없습니다. ./install.sh sqlite | mariadb | external 로 실행하세요"
@@ -154,6 +157,7 @@ if [ "$FILE" = docker-compose.mariadb.yml ]; then
 	done
 fi
 PREV="$(getenv MON_VERSION)"
+[ "$PREV" != "$VERSION" ] || PREV="" # the same bundle again, or the run that made .env
 setenv MON_VERSION "$VERSION"
 
 if [ "$FIRST" = 1 ]; then
@@ -219,7 +223,7 @@ say "완료: $(getenv MON_PUBLIC_URL)"
 dp="$(getenv MON_PORT)"
 ap="$(getenv MON_AGENT_PORT)"
 echo "방화벽: 대시보드 ${dp:-8080} 포트는 관리자 PC에, 수집 ${ap:-8090} 포트(HTTPS)는 모니터링할 서버들에 열어 주세요."
-if [ -n "$PREV" ] && [ "$PREV" != "$VERSION" ]; then
+if [ -n "$PREV" ]; then
 	echo "이전 이미지 정리: docker image rm monitoring-server:$PREV"
 	echo "에이전트도 새 버전으로 올리려면 README.txt의 '에이전트 업그레이드'를 보세요 (등록 정보 유지)."
 fi

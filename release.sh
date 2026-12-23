@@ -196,7 +196,8 @@ chmod +x "$OUT/install.sh"
 echo "$VERSION" >"$OUT/VERSION"
 (cd "$OUT" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 >SHA256SUMS)
 
-tar -C dist/release -czf "dist/release/$NAME.tar.gz" "$NAME"
+# macOS tar would add a ._ file and xattr headers for every file.
+COPYFILE_DISABLE=1 tar --no-xattrs -C dist/release -czf "dist/release/$NAME.tar.gz" "$NAME"
 (cd dist/release && shasum -a 256 "$NAME.tar.gz" >"$NAME.tar.gz.sha256")
 echo
 du -sh "$OUT"/images/* "$OUT/agents" "dist/release/$NAME.tar.gz"

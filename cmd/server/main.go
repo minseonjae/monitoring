@@ -208,12 +208,13 @@ func resetPassword(ctx context.Context, db *server.Store) {
 	fmt.Fprintln(os.Stderr, "\n변경했습니다. 기존 로그인 세션은 모두 종료됐습니다.")
 }
 
-// tlsNoise drops the handshake errors every port scanner or plain-HTTP
-// client causes on the agent port; other server errors are kept.
+// tlsNoise drops the errors that every port scanner, plain-HTTP client or
+// peer that rejects the certificate causes on the agent port; other server
+// errors are kept.
 type tlsNoise struct{}
 
 func (tlsNoise) Write(p []byte) (int, error) {
-	if strings.Contains(string(p), "TLS handshake error") {
+	if s := string(p); strings.Contains(s, "TLS handshake error") || strings.Contains(s, "http2: server: error reading preface") {
 		return len(p), nil
 	}
 	return os.Stderr.Write(append([]byte(time.Now().Format("2006/01/02 15:04:05 ")), p...))
