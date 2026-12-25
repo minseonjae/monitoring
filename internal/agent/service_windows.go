@@ -43,28 +43,46 @@ func InstallService(cfgPath string) error {
 	}
 	defer m.Disconnect()
 
-	// Reinstall: stop and remove the old service first so its exe is free.
-	if old, err := m.OpenService(serviceName); err == nil {
-		stopAndWait(old)
-		_ = old.Delete()
-		old.Close()
-		waitDeleted(m)
+	// Reinstall: change the service in place. Deleting it would not work while
+	// the Services window or Task Manager has it open, and would leave the
+	// machine without an agent.
+	s, _ := m.OpenService(serviceName) // nil: not installed yet
+	if s != nil {
+		defer s.Close()
 	}
 
 	bin := installedBinaryPath()
-	if err := copySelf(bin); err != nil {
+	if err := replaceBinary(bin, s); err != nil {
+		if s != nil {
+			_ = s.Start() // the old version goes on
+		}
 		return fmt.Errorf("실행 파일 복사 실패: %w", err)
 	}
-	s, err := m.CreateService(serviceName, bin, mgr.Config{
+	cfg := mgr.Config{
+		ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
 		DisplayName:      serviceDisplay,
 		Description:      "서버 사용량을 모니터링 대시보드로 보냅니다.",
 		StartType:        mgr.StartAutomatic,
 		DelayedAutoStart: true, // let the network come up first
-	}, "run", "--config", cfgPath)
+	}
+	args := []string{"run", "--config", cfgPath}
+	if s != nil {
+		cfg.BinaryPathName = windows.EscapeArg(bin)
+		for _, a := range args {
+			cfg.BinaryPathName += " " + windows.EscapeArg(a)
+		}
+		if err = s.UpdateConfig(cfg); err != nil {
+			_ = s.Start()
+		}
+	} else if s, err = m.CreateService(serviceName, bin, cfg, args...); err == nil {
+		defer s.Close()
+	}
+	if errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return fmt.Errorf("이전 서비스가 아직 지워지는 중입니다. 서비스 창(services.msc)과 작업 관리자를 닫고 --token 없이 install을 다시 실행하세요: %w", err)
+	}
 	if err != nil {
 		return fmt.Errorf("서비스 등록 실패: %w", err)
 	}
-	defer s.Close()
 	// Restart on crash: 5 s, 5 s, then 30 s; the failure count resets daily.
 	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
@@ -75,6 +93,23 @@ func InstallService(cfgPath string) error {
 		return fmt.Errorf("서비스 시작 실패: %w", err)
 	}
 	return nil
+}
+
+// replaceBinary stops the service, if there is one, and copies this program to
+// bin. Windows refuses to replace a file that is in use, which it can be for a
+// moment more: the old process is still ending or has just been restarted, or
+// a virus scanner reads the new file.
+func replaceBinary(bin string, s *mgr.Service) (err error) {
+	for range 20 {
+		if s != nil {
+			stopAndWait(s)
+		}
+		if err = copySelf(bin); err == nil {
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return err
 }
 
 // UninstallService stops and removes the service, binary and (optionally) config.
@@ -116,7 +151,7 @@ func stopAndWait(s *mgr.Service) {
 }
 
 // waitDeleted waits until the SCM has really removed the service (it
-// lingers while handles are open), so CreateService does not fail.
+// lingers while handles are open), so a new installation does not fail.
 func waitDeleted(m *mgr.Mgr) {
 	for i := 0; i < 50; i++ {
 		s, err := m.OpenService(serviceName)
