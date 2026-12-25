@@ -26,6 +26,7 @@ type cpuIdentity struct {
 	threads int
 	maxMHz  float64
 	kinds   string // P/E per logical CPU, hybrid CPUs only
+	lpCores []int  // the low-power ones among the E
 }
 
 func readCPUIdentity() cpuIdentity {
@@ -51,10 +52,21 @@ func readCPUIdentity() cpuIdentity {
 	if id.model == "" {
 		id.model = "Unknown"
 	}
-	if k := coreKinds(); len(k) == id.threads && strings.Contains(k, "P") && strings.Contains(k, "E") {
-		id.kinds = k
-	}
+	id.setKinds(coreKinds())
 	return id
+}
+
+// setKinds takes coreKinds' answer: P, E or L (low-power E) per logical CPU.
+func (id *cpuIdentity) setKinds(k string) {
+	if len(k) != id.threads || !strings.Contains(k, "P") || !strings.ContainsAny(k, "EL") {
+		return
+	}
+	id.kinds = strings.ReplaceAll(k, "L", "E")
+	for i := range k {
+		if k[i] == 'L' {
+			id.lpCores = append(id.lpCores, i)
+		}
+	}
 }
 
 // buildStatic gathers the rarely-changing host description and hashes it so
@@ -68,6 +80,7 @@ func (c *Collector) buildStatic() *proto.Static {
 		CPUCores:     c.cpuID.cores,
 		CPUThreads:   c.cpuID.threads,
 		CoreKinds:    c.cpuID.kinds,
+		LPCores:      c.cpuID.lpCores,
 		CPUMaxMHz:    round(c.cpuID.maxMHz, 0),
 		NICs:         nicInfos(),
 		Docker:       c.docker.available(),

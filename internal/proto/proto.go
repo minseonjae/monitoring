@@ -65,6 +65,7 @@ type Static struct {
 	CPUCores     int       `json:"cpu_cores"`            // physical (0 = unknown)
 	CPUThreads   int       `json:"cpu_threads"`          // logical
 	CoreKinds    string    `json:"core_kinds,omitempty"` // per logical CPU: P (performance) or E (efficiency); empty if not hybrid
+	LPCores      []int     `json:"lp_cores,omitempty"`   // the low-power ones (Intel LP-E) among the E; an older page still shows them as E
 	CPUMaxMHz    float64   `json:"cpu_max_mhz,omitempty"`
 	MemTotal     uint64    `json:"mem_total"`
 	SwapTotal    uint64    `json:"swap_total"`

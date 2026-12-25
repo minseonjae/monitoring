@@ -4,20 +4,24 @@ package agent
 
 import (
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 // coreKinds: Intel hybrid CPUs (12th gen+) list their performance and
-// efficiency CPUs under separate PMU devices.
+// efficiency CPUs under separate PMU devices. Core Ultra 200H has a third one
+// for its low-power efficiency cores (kernel 6.13+); on other chips those are
+// among the efficiency CPUs.
 func coreKinds() string {
 	p := cpuList("/sys/devices/cpu_core/cpus")
 	e := cpuList("/sys/devices/cpu_atom/cpus")
+	lp := cpuList("/sys/devices/cpu_lowpower/cpus")
 	if len(p) == 0 || len(e) == 0 {
 		return ""
 	}
 	n := 0
-	for _, c := range append(p, e...) {
+	for _, c := range slices.Concat(p, e, lp) {
 		n = max(n, c+1)
 	}
 	b := []byte(strings.Repeat("?", n))
@@ -26,6 +30,9 @@ func coreKinds() string {
 	}
 	for _, c := range e {
 		b[c] = 'E'
+	}
+	for _, c := range lp {
+		b[c] = 'L'
 	}
 	if strings.Contains(string(b), "?") {
 		return ""

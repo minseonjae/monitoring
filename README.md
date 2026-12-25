@@ -239,7 +239,8 @@ NAS에는 아무것도 설치하지 않습니다. 대시보드의 **Synology NAS
 그러면 에이전트가 `C:\Program Files\monitoring-agent\`에 설치되고, 자동 시작 서비스로 등록됩니다. 비정상 종료하면 5초 뒤 다시 시작합니다.
 설정 파일(`C:\ProgramData\monitoring-agent\agent.json`)에는 호스트 비밀키가 있으므로 SYSTEM과 Administrators만 읽을 수 있게 권한을 겁니다.
 로그는 같은 폴더의 `agent.log`에 남습니다 (5 MB가 넘으면 `agent.log.old`로 바꾸고 새로 씁니다). 제거하려면 관리자 PowerShell에서 `& "C:\Program Files\monitoring-agent\monitoring-agent.exe" uninstall`을 실행하세요.
-Windows에서는 온도, Docker 수집을 지원하지 않습니다.
+코어별 사용률은 하이브리드 CPU(Intel 12세대 이후 등)면 성능·효율·저전력 효율 코어로 나눠 보여줍니다.
+Windows에서는 온도·전력, Docker 수집을 지원하지 않습니다.
 
 ## 대시보드
 
@@ -291,7 +292,8 @@ Windows에서는 온도, Docker 수집을 지원하지 않습니다.
 | GPU (NVIDIA) | ✅ 코드 완료, 장비 없어 미검증 |
 | 알림 (규칙, 기록, 웹훅) | ✅ |
 | Synology NAS (DSM API, 인증서 고정, 암호화 저장) | ✅ 실제 DS218+ (DSM 7.2.2)에서 확인. 실시간 약 1.2초 간격 (DSM 응답 자체가 약 1초) |
-| Windows 서비스 설치 (SCM, 재시작 정책, 설정 파일 ACL) | ✅ 빌드 확인, **Windows 실기 검증 필요** |
+| Windows 서비스 설치 (SCM, 재시작 정책, 설정 파일 ACL) | ✅ Windows 11에서 설치·수집 확인, 재시작 정책·ACL·업그레이드는 **실기 검증 필요** |
+| 코어별 사용률을 성능·효율 코어로 나눠 보기 (Apple Silicon, Intel 하이브리드) | ✅ macOS에서 확인. Windows는 실제 PC에서 뽑은 기록과 Wine으로 확인, Windows·Linux **실기 검증 필요** |
 | 32비트 ARM(라즈베리파이)·Intel Mac 에이전트 | ✅ 빌드 확인, 실기 검증 필요 |
 | 에이전트 업그레이드 (`--token` 없이 `install`, 호스트 ID 유지) | ✅ 코드 완료, 실기 검증 필요 |
 | 배포: 재현 가능한 이미지(digest 고정), 번들 agents/ = /downloads/, install.sh 덮어쓰기·방식 전환 방지 | ✅ |

@@ -1327,16 +1327,21 @@ async function pageHost(id) {
     h('div', { class: 'panel-head' }, h('h2', { text: t('코어별 사용률') }), h('span', { class: 'spacer' }), coresAvg), coresEl);
   let coresKey = '', coreTiles = [], groupAvg = [];
   // Hybrid CPUs (Apple Silicon, Intel 12th gen+) are shown per core type.
-  function renderCores(cores, kinds) {
-    const key = `${cores.length}:${kinds || ''}`;
+  // lp_cores: the low-power ones among the E-cores, in the same colour.
+  function renderCores(cores, st) {
+    const kinds = st?.core_kinds, lp = st?.lp_cores || [];
+    const smt = st?.cpu_cores > 0 && st.cpu_threads > st.cpu_cores; // then a tile is a thread
+    const key = `${cores.length}:${kinds || ''}:${lp}:${smt}`;
     if (key !== coresKey) {
       coresKey = key;
       coreTiles = []; groupAvg = [];
+      const kind = i => (kinds[i] === 'E' && lp.includes(i) ? 'LP' : kinds[i]);
       const groups = kinds && kinds.length === cores.length
-        ? [['P', t('성능 코어')], ['E', t('효율 코어')]].filter(([k]) => kinds.includes(k))
+        ? [['P', t('성능 코어')], ['E', t('효율 코어')], ['LP', t('저전력 효율 코어')]].filter(([k]) => cores.some((_, i) => kind(i) === k))
         : [[null, '']];
       coresEl.replaceChildren(...groups.map(([k, label]) => {
-        const idx = cores.map((_, i) => i).filter(i => !k || kinds[i] === k);
+        const cls = k && `kind-${k === 'P' ? 'P' : 'E'}`;
+        const idx = cores.map((_, i) => i).filter(i => !k || kind(i) === k);
         const avg = h('b', { class: 'num' });
         groupAvg.push({ idx, avg });
         const grid = h('div', { class: 'cores' }, idx.map(i => {
@@ -1344,12 +1349,12 @@ async function pageHost(id) {
           const fill = h('i');
           const bar = h('div', { class: 'bar' }, fill);
           coreTiles[i] = { val, fill, bar };
-          return h('div', { class: `core ${k ? `kind-${k}` : ''}` },
+          return h('div', { class: `core ${cls || ''}` },
             h('div', { class: 'core-top' }, h('span', { class: 'core-id', text: k ? `${k}${i}` : `#${i}` }), val), bar);
         }));
         return h('div', { class: 'core-group' },
-          label ? h('div', { class: 'core-group-head' }, h('span', { class: `core-kind kind-${k}`, text: k }),
-            h('span', { text: t('{label} {n}개', { label, n: idx.length }) }), h('span', { class: 'muted' }, t('평균 '), avg)) : null,
+          label ? h('div', { class: 'core-group-head' }, h('span', { class: `core-kind ${cls}`, text: k }),
+            h('span', { text: t(smt ? '{label} {n}스레드' : '{label} {n}개', { label, n: idx.length }) }), h('span', { class: 'muted' }, t('평균 '), avg)) : null,
           grid);
       }));
     }
@@ -1360,7 +1365,7 @@ async function pageHost(id) {
       if (t.w !== w) { t.fill.style.width = w; t.w = w; }
       if (t.bar.className !== cls) t.bar.className = cls;
     });
-    for (const g of groupAvg) setText(g.avg, fmt.pct(g.idx.reduce((a, i) => a + cores[i], 0) / g.idx.length));
+    for (const g of groupAvg) setText(g.avg, room(fmt.pct, g.idx.reduce((a, i) => a + cores[i], 0) / g.idx.length));
     setText(coresAvg, cores.length ? t('{n}스레드 평균 {p}', { n: cores.length, p: room(fmt.pct, cores.reduce((a, b) => a + b, 0) / cores.length) }) : '');
   }
   const diskBody = h('tbody');
@@ -1510,7 +1515,7 @@ async function pageHost(id) {
     // cores
     const cores = s?.cores || [];
     showEl(coresPanel, cores.length > 0);
-    if (cores.length) renderCores(cores, st?.core_kinds);
+    if (cores.length) renderCores(cores, st);
 
     // Disks at 75 % or more are coloured like the meters (warn, crit).
     syncRows(diskBody, (d.disks || []).map(x => {

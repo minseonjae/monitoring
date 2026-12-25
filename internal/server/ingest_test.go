@@ -191,11 +191,11 @@ func TestSanitizeCaps(t *testing.T) {
 	if s.Disks[0].Mount != "/mnt/[31mredline" || len([]rune(s.DockerErr)) != 512 {
 		t.Fatalf("strings: %q %d", s.Disks[0].Mount, len([]rune(s.DockerErr)))
 	}
-	st := proto.Static{Hostname: "a\x00b", NICs: make([]proto.NICInfo, maxItems+1), CPUThreads: -3}
+	st := proto.Static{Hostname: "a\x00b", NICs: make([]proto.NICInfo, maxItems+1), CPUThreads: -3, LPCores: make([]int, maxCores+1)}
 	st.NICs[0].Addrs = make([]string, 100)
 	sanitizeStatic(&st)
-	if st.Hostname != "ab" || len(st.NICs) != maxItems || len(st.NICs[0].Addrs) != 64 || st.CPUThreads != 0 {
-		t.Fatalf("static: %q nics %d addrs %d threads %d", st.Hostname, len(st.NICs), len(st.NICs[0].Addrs), st.CPUThreads)
+	if st.Hostname != "ab" || len(st.NICs) != maxItems || len(st.NICs[0].Addrs) != 64 || st.CPUThreads != 0 || len(st.LPCores) != maxCores {
+		t.Fatalf("static: %q nics %d addrs %d threads %d lp %d", st.Hostname, len(st.NICs), len(st.NICs[0].Addrs), st.CPUThreads, len(st.LPCores))
 	}
 }
 

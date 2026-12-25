@@ -436,7 +436,7 @@ func sanitizeStatic(st *proto.Static) {
 	st.Hash, st.AgentVersion = text(st.Hash, 128), text(st.AgentVersion, 64)
 	st.Hostname, st.OS, st.OSVersion = text(st.Hostname, 255), text(st.OS, 32), text(st.OSVersion, 255)
 	st.Arch, st.CPUModel = text(st.Arch, 32), text(st.CPUModel, 255)
-	st.CoreKinds = text(st.CoreKinds, maxCores)
+	st.CoreKinds, st.LPCores = text(st.CoreKinds, maxCores), capLen(st.LPCores, maxCores)
 	st.CPUCores = min(max(st.CPUCores, 0), 1<<16)
 	st.CPUThreads = min(max(st.CPUThreads, 0), 1<<16)
 	if math.IsNaN(st.CPUMaxMHz) || st.CPUMaxMHz < 0 || st.CPUMaxMHz > 1e6 {

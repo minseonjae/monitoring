@@ -57,6 +57,9 @@
   Proxmox `vmbr` 등은 빼서 같은 트래픽을 두 번 세지 않음(장치 정보가 없는 LXC·컨테이너 안에서는 이름으로 판단). macOS는 `bridge`·`vmenet` 등 제외.
 - CPU 온도: Linux는 CPU 칩의 패키지 값(Intel `Package id`, AMD `Tdie`/`Tctl`), 없으면 코어 센서 평균. ACPI(`acpitz`)는 CPU 센서가 없을 때만 씀.
   macOS는 SMC.
+- 코어 종류(P 성능, E 효율): macOS는 장치 트리, Linux는 `cpu_core`·`cpu_atom` 장치, Windows는 `GetLogicalProcessorInformationEx`의 효율 등급(가장 높은 것이 P).
+  Intel의 저전력 효율 코어(LP-E)는 효율 등급이 E와 같아서, Windows에서는 P코어에 있는 L3 캐시가 없는 코어로 알아봄. Linux에서는 `cpu_lowpower` 장치가 있을 때(Core Ultra 200H, 커널 6.13 이상)만 구분하고, 다른 칩에서는 E로 셈(200H는 그보다 낮은 커널이면 P·E 구분도 나오지 않음).
+  `core_kinds`에는 E로 두고 번호만 `lp_cores`에 따로 보내므로, 이전 버전 화면에서는 효율 코어로 보임.
 - 30초마다: 디스크 사용량
 - 변경 시에만: 고정 정보(CPU 모델, NIC·디스크 목록 등) — 해시로 비교
 
